@@ -1,0 +1,115 @@
+name: Check SEC cash against Excel
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Compare 24 quarterly cash balances
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          import time
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          TAG = "CashAndCashEquivalentsAtCarryingValue"
+          # Baseline from the workbook: period end, original SEC accession, cash in USD millions.
+          BASELINE = {
+              ("Ford", "0000037996"): [
+                  ("2024-03-31", "0000037996-24-000075", 19721),
+                  ("2024-06-30", "0000037996-24-000144", 19953),
+                  ("2024-09-30", "0000037996-24-000185", 23449),
+                  ("2024-12-31", "0000037996-25-000013", 22935),
+                  ("2025-03-31", "0000037996-25-000072", 20864),
+                  ("2025-06-30", "0000037996-25-000147", 23020),
+                  ("2025-09-30", "0000037996-25-000186", 26788),
+                  ("2025-12-31", "0000037996-26-000015", 23356),
+              ],
+              ("General Motors", "0001467858"): [
+                  ("2024-03-31", "0001467858-24-000076", 17635),
+                  ("2024-06-30", "0001467858-24-000102", 22516),
+                  ("2024-09-30", "0001467858-24-000117", 23744),
+                  ("2024-12-31", "0001467858-25-000032", 19872),
+                  ("2025-03-31", "0001467858-25-000096", 20570),
+                  ("2025-06-30", "0001467858-25-000121", 22381),
+                  ("2025-09-30", "0001467858-25-000143", 22910),
+                  ("2025-12-31", "0001467858-26-000013", 20945),
+              ],
+              ("Tesla", "0001318605"): [
+                  ("2024-03-31", "0001628280-24-017503", 11805),
+                  ("2024-06-30", "0001628280-24-032662", 14635),
+                  ("2024-09-30", "0001628280-24-043486", 18111),
+                  ("2024-12-31", "0001628280-25-003063", 16139),
+                  ("2025-03-31", "0001628280-25-018911", 16352),
+                  ("2025-06-30", "0001628280-25-035806", 15587),
+                  ("2025-09-30", "0001628280-25-045968", 18289),
+                  ("2025-12-31", "0001628280-26-003952", 16513),
+              ],
+          }
+
+          def fetch_usd(cik: str, agent: str) -> list[dict]:
+              url = f"https://data.sec.gov/api/xbrl/companyconcept/CIK{cik}/us-gaap/{TAG}.json"
+              request = Request(url, headers={"User-Agent": agent, "Accept": "application/json"})
+              for attempt in range(3):
+                  try:
+                      with urlopen(request, timeout=30) as response:
+                          payload = json.load(response)
+                      if int(payload["cik"]) != int(cik) or payload["tag"] != TAG:
+                          raise ValueError("Unexpected CIK or concept in response")
+                      return payload["units"]["USD"]
+                  except HTTPError as error:
+                      if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                          raise
+                  except (TimeoutError, URLError):
+                      if attempt == 2:
+                          raise
+                  time.sleep(5 * (2 ** attempt))
+
+          def compare(facts: list[dict], end: str, accession: str, expected: int) -> tuple[str, str]:
+              values = {f["val"] for f in facts if f.get("end") == end and f.get("accn") == accession
+                        and not f.get("start")}
+              if not values:
+                  return "Missing", "-"
+              if len(values) > 1:
+                  return "Conflicting facts", ", ".join(f"{v / 1_000_000:g}" for v in sorted(values))
+              actual = values.pop()
+              return ("Match" if actual == expected * 1_000_000 else "Mismatch",
+                      f"{actual / 1_000_000:,.6f}".rstrip("0").rstrip("."))
+
+          def main() -> int:
+              agent = os.environ.get("SEC_USER_AGENT", "").strip()
+              if "@" not in agent or "\n" in agent or "\r" in agent:
+                  raise SystemExit("Set the SEC_USER_AGENT repository secret to a project name and contact email.")
+              rows = []
+              matched = 0
+              for (company, cik), periods in BASELINE.items():
+                  try:
+                      facts = fetch_usd(cik, agent)
+                      error_message = ""
+                  except (OSError, ValueError, KeyError) as error:
+                      facts = []
+                      error_message = f"Fetch error ({error})"
+                  for end, accession, expected in periods:
+                      status, actual = (error_message, "-") if error_message else compare(facts, end, accession, expected)
+                      matched += status == "Match"
+                      rows.append(f"| {company} | {end} | {expected:,} | {actual} | {status} |")
+                  time.sleep(1)
+              report = "\n".join([f"## Cash reconciliation: {matched}/{len(rows)} matched", "",
+                                  "| Company | Period end | Workbook ($M) | SEC ($M) | Result |",
+                                  "|---|---|---:|---:|---|", *rows])
+              print(report)
+              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+                  print(report, file=summary)
+              return int(matched != len(rows))
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
