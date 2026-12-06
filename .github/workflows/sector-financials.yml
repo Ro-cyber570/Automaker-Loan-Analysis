@@ -1,0 +1,61 @@
+name: Sector quarterly financials
+run-name: ${{ inputs.request_id || 'Sector quarterly financials' }}
+on:
+  workflow_dispatch:
+    inputs:
+      industries:
+        description: Comma-separated SEC SIC codes (3711 motor vehicles, 2834 pharmaceuticals, 2911 petroleum refining)
+        type: string
+        required: true
+        default: '3711,2834,2911'
+      start_year:
+        description: First fiscal year
+        type: string
+        required: true
+        default: '2021'
+      end_year:
+        description: Last fiscal year (annual filings must be available)
+        type: string
+        required: true
+        default: '2025'
+      top_n:
+        description: Companies per industry, ranked independently each fiscal year
+        type: string
+        default: '5'
+      request_id:
+        description: Internal identifier used by the Neon loader
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check annual selection and validation contracts
+        run: python -m unittest discover -s tests -v
+      - name: Discover annual leaders, extract and validate
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          START_YEAR: ${{ inputs.start_year }}
+          END_YEAR: ${{ inputs.end_year }}
+          INDUSTRIES: ${{ inputs.industries }}
+          TOP_N: ${{ inputs.top_n }}
+        shell: bash
+        run: >-
+          python scripts/sector_financials.py
+          --start-year "$START_YEAR" --end-year "$END_YEAR"
+          --industries "$INDUSTRIES" --top-n "$TOP_N"
+      - name: Downloadable data, rankings and validation report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: sector-financials
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7

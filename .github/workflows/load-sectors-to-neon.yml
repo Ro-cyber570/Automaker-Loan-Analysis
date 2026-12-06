@@ -1,0 +1,63 @@
+name: Load sector data to Neon
+on:
+  workflow_dispatch:
+    inputs:
+      industries:
+        description: Comma-separated SEC SIC codes
+        type: string
+        required: true
+        default: '3711,2834,2911'
+      start_year:
+        description: First fiscal year
+        type: string
+        required: true
+        default: '2021'
+      end_year:
+        description: Last fiscal year
+        type: string
+        required: true
+        default: '2025'
+      top_n:
+        description: Companies per industry per fiscal year
+        type: string
+        default: '5'
+      preview_only:
+        description: Inspect and validate an existing artifact without extracting or writing data
+        type: boolean
+        default: false
+      source_run_id:
+        description: Optional numeric source run ID for a repeatable reload
+        type: string
+        default: ''
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: sector-neon-load
+  cancel-in-progress: false
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'psycopg[binary]==3.2.13'
+      - name: Reuse or extract the requested dataset, validate and load
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          START_YEAR: ${{ inputs.start_year }}
+          END_YEAR: ${{ inputs.end_year }}
+          INDUSTRIES: ${{ inputs.industries }}
+          TOP_N: ${{ inputs.top_n }}
+          PREVIEW: ${{ inputs.preview_only }}
+          SOURCE_ID: ${{ inputs.source_run_id }}
+        shell: bash
+        run: |
+          args=(--start-year "$START_YEAR" --end-year "$END_YEAR" --industries "$INDUSTRIES" --top-n "$TOP_N")
+          if [ "$PREVIEW" = 'true' ]; then args+=(--preview); fi
+          if [ -n "$SOURCE_ID" ]; then args+=(--source-run-id "$SOURCE_ID"); fi
+          python scripts/load_sector_data.py "${args[@]}"
