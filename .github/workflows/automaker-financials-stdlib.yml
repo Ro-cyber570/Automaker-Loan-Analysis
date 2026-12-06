@@ -1,4 +1,4 @@
-name: Automaker quarterly financials
+name: Automaker quarterly financials 5 Years
 on:
   workflow_dispatch:
     inputs:
