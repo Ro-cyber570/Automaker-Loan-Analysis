@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { GET } from "../app/api/financials/route.ts";
 import { GET as auditGet } from "../app/api/audit/[accession]/route.ts";
+import { GET as pbidsGet } from "../app/api/powerbi/pbids/route.ts";
 import { POST as ingestCompanyPost } from "../app/api/ingest/company/route.ts";
 import { POST as ingestSectorPost } from "../app/api/ingest/sector/route.ts";
 import {
@@ -136,4 +137,16 @@ test("audit and ingest API routes enforce strict input validation", async () => 
     })
   );
   assert.equal(badSector.status, 400);
+
+  delete process.env.NEON_DATABASE_URL;
+  assert.equal((await pbidsGet(new Request("http://localhost/api/powerbi/pbids"))).status, 503);
+  process.env.NEON_DATABASE_URL = "postgresql://secret_user:secret_pass@ep-demo.us-east-2.aws.neon.tech/neondb?sslmode=require";
+  const pbidsRes = await pbidsGet(new Request("http://localhost/api/powerbi/pbids"));
+  assert.equal(pbidsRes.status, 200);
+  const pbidsText = await pbidsRes.text();
+  assert.ok(!pbidsText.includes("secret_user") && !pbidsText.includes("secret_pass"));
+  const pbidsJson = JSON.parse(pbidsText);
+  assert.equal(pbidsJson.connections[0].details.protocol, "postgresql");
+  assert.equal(pbidsJson.connections[0].details.address.server, "ep-demo.us-east-2.aws.neon.tech");
+  assert.equal(pbidsJson.connections[0].details.address.database, "neondb");
 });

@@ -1984,9 +1984,45 @@ export default function Home() {
             Neon. Your connection string is never sent to the browser.
           </p>
           <p>
-            Power BI can use the same reporting view. Its refresh and publishing
-            are separate from this interface.
+            Power BI Desktop connects directly to{" "}
+            <code>public.v_watchlist_financials</code> and{" "}
+            <code>public.v_sector_financials</code> in Neon. Native{" "}
+            <code>.pbix</code> binaries are compiled only by Power BI Desktop,
+            so you can download a credential-free <code>.pbids</code> data
+            source, a ready-to-paste Power Query (<code>.pq</code>) script, or
+            the filtered dataset as <code>.csv</code>:
           </p>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "10px 0 14px" }}>
+            {data?.source === "neon" && (
+              <>
+                <a
+                  className="button button-green"
+                  href="/api/powerbi/pbids"
+                  download="creditscope-neon.pbids"
+                >
+                  <ArrowDownToLine size={15} />
+                  Download .pbids (Power BI)
+                </a>
+                <a
+                  className="button button-white"
+                  href="/api/powerbi/pbids?format=pq"
+                  download="creditscope-powerquery.pq"
+                >
+                  <ArrowDownToLine size={15} />
+                  Download Power Query (.pq)
+                </a>
+              </>
+            )}
+            <button
+              type="button"
+              className="button button-white"
+              onClick={exportData}
+              disabled={!rows.length}
+            >
+              <ArrowDownToLine size={15} />
+              Export filtered CSV
+            </button>
+          </div>
           <div className="section-callout">
             <TriangleAlert size={20} />
             <p>
