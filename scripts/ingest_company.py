@@ -12,6 +12,29 @@ import load_sector_data as loader
 import sector_financials as data
 
 
+def summarize_filing_availability(submissions, companyfacts):
+    """Inspect SEC submissions & companyfacts to see what periodic 10-Q/10-K history exists."""
+    recent = submissions.get("filings", {}).get("recent", {})
+    forms = recent.get("form", [])
+    filing_dates = recent.get("filingDate", [])
+    report_dates = recent.get("reportDate", [])
+    periodic = _extract_recent_filings(submissions)
+    report_years = sorted(
+        {int(f["period_end"][:4]) for f in periodic if f.get("period_end", "")[:4].isdigit()}
+    )
+    has_us_gaap = bool(companyfacts.get("facts", {}).get("us-gaap"))
+    latest_form = forms[0] if forms else ""
+    latest_filed = filing_dates[0] if filing_dates else ""
+    return {
+        "periodic_count": len(periodic),
+        "earliest_year": report_years[0] if report_years else None,
+        "latest_year": report_years[-1] if report_years else None,
+        "has_us_gaap": has_us_gaap,
+        "latest_form": latest_form,
+        "latest_filing_date": latest_filed,
+    }
+
+
 def _extract_recent_filings(submissions):
     """Collect 10-K and 10-Q filings metadata from SEC submissions JSON."""
     recent = submissions.get("filings", {}).get("recent", {})
@@ -427,12 +450,36 @@ def main():
     companyfacts = json.loads(
         data.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", agent).decode("utf8")
     )
-    rows, audit_items = build_company_rows(submissions, companyfacts, args.start_year, args.end_year)
+    availability = summarize_filing_availability(submissions, companyfacts)
+    company_name = submissions.get("name") or companyfacts.get("entityName") or f"CIK {cik}"
+    if availability["periodic_count"] == 0 or not availability["has_us_gaap"]:
+        latest_desc = (
+            f" (latest SEC filing: {availability['latest_form']} on {availability['latest_filing_date']})"
+            if availability["latest_form"]
+            else ""
+        )
+        data.note(
+            f"No 10-Q or 10-K US-GAAP disclosures found for CIK {cik} ({company_name}) yet{latest_desc}. "
+            "SEC data will be available after the issuer's first 10-Q or 10-K filing."
+        )
+        return
+    effective_start = args.start_year
+    if availability["earliest_year"] and availability["earliest_year"] > args.start_year:
+        effective_start = availability["earliest_year"]
+        data.note(
+            f"SEC 10-Q/10-K disclosures for CIK {cik} ({company_name}) begin in {effective_start} "
+            f"(requested {args.start_year}); fetching as far back as SEC has disclosed ({effective_start}–{args.end_year})."
+        )
+    rows, audit_items = build_company_rows(submissions, companyfacts, effective_start, args.end_year)
     if not rows:
-        raise ValueError(f"No quarterly 10-Q/10-K US-GAAP observations found for CIK {cik}.")
+        data.note(
+            f"No quarterly 10-Q/10-K US-GAAP observations found for CIK {cik} ({company_name}) in {effective_start}–{args.end_year}. "
+            f"Available SEC periodic report years: {availability['earliest_year']}–{availability['latest_year']}."
+        )
+        return
     load_company(url, cik, rows, audit_items, args.run_id)
     data.note(
-        f"Ingested {len(rows)} quarterly observations for CIK {cik} into public.company_quarterly_facts."
+        f"Ingested {len(rows)} quarterly observations for CIK {cik} ({company_name}) into public.company_quarterly_facts."
     )
 
 

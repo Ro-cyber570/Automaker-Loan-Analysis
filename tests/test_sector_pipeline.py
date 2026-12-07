@@ -679,6 +679,28 @@ class SectorTests(unittest.TestCase):
         self.assertEqual(rows[0]["debt_basis"], "zero_debt_reconciled")
         self.assertEqual(rows[0]["capex_ytd_usd_m"], data.Decimal("976"))
 
+    def test_ingest_company_summarizes_new_issuer_without_periodic_filings(self):
+        submissions = {
+            "cik": "0002130357",
+            "name": "Anthropic, PBC",
+            "filings": {
+                "recent": {
+                    "form": ["4", "424B4", "EFFECT"],
+                    "accessionNumber": ["0002130357-26-000003", "0002130357-26-000002", "0002130357-26-000001"],
+                    "filingDate": ["2026-12-01", "2026-11-19", "2026-11-18"],
+                    "reportDate": ["2026-11-27", "", ""],
+                }
+            },
+        }
+        companyfacts = {"cik": 2130357, "facts": {"ffd": {"FeeExhibit": {}}}}
+        avail = ingest_company.summarize_filing_availability(submissions, companyfacts)
+        self.assertEqual(avail["periodic_count"], 0)
+        self.assertFalse(avail["has_us_gaap"])
+        self.assertEqual(avail["latest_form"], "4")
+        rows, audit = ingest_company.build_company_rows(submissions, companyfacts, 2021, 2026)
+        self.assertEqual(rows, [])
+        self.assertEqual(audit, [])
+
 
 if __name__ == "__main__":
     unittest.main()

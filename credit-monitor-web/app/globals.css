@@ -1115,3 +1115,7 @@ th {
   border-color: #bfe0cd;
   background: #f4fbf7;
 }
+.section-callout.is-warn {
+  border-color: #f1b8b8;
+  background: #fff6f6;
+}

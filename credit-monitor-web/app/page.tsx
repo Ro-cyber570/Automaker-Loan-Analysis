@@ -135,6 +135,13 @@ export default function Home() {
     >([]),
     [chosenCik, setChosenCik] = useState(""),
     [chosenLabel, setChosenLabel] = useState(""),
+    [cikAvailability, setCikAvailability] = useState<{
+      loading: boolean;
+      has_periodic_filings?: boolean;
+      earliest_report_year?: number | null;
+      latest_report_year?: number | null;
+      notice?: string;
+    } | null>(null),
     [selectedSectors, setSelectedSectors] = useState<string[]>(["3711", "2834", "2911"]),
     [sectorQuery, setSectorQuery] = useState(""),
     [secSectors, setSecSectors] = useState<
@@ -364,6 +371,47 @@ export default function Home() {
     }, 220);
     return () => clearTimeout(timer);
   }, [tickerQuery, ingestOpen, ingestTab]);
+  useEffect(() => {
+    const clean = chosenCik.trim();
+    if (!ingestOpen || ingestTab !== "company" || !/^\d{1,10}$/.test(clean)) {
+      setCikAvailability(null);
+      return;
+    }
+    let cancelled = false;
+    setCikAvailability({ loading: true });
+    const timer = setTimeout(() => {
+      fetch(`/api/tickers/search?cik=${encodeURIComponent(clean)}`, { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (cancelled || !payload) return;
+          setCikAvailability({
+            loading: false,
+            has_periodic_filings: payload.has_periodic_filings,
+            earliest_report_year: payload.earliest_report_year ?? null,
+            latest_report_year: payload.latest_report_year ?? null,
+            notice: payload.notice || "",
+          });
+          if (
+            typeof payload.earliest_report_year === "number" &&
+            payload.earliest_report_year > ingestStart
+          ) {
+            const clampedEnd =
+              typeof payload.latest_report_year === "number"
+                ? Math.max(payload.earliest_report_year, Math.min(2026, payload.latest_report_year))
+                : Math.max(payload.earliest_report_year, ingestEnd);
+            setIngestStart(payload.earliest_report_year);
+            if (clampedEnd > ingestEnd) setIngestEnd(clampedEnd);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setCikAvailability(null);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [chosenCik, ingestOpen, ingestTab]);
   useEffect(() => {
     if (!activeJob || activeJob.status === "completed") return;
     const timer = setInterval(async () => {
@@ -2182,6 +2230,31 @@ export default function Home() {
                     onChange={(e) => setChosenCik(e.target.value)}
                   />
                 </label>
+                {cikAvailability && (
+                  <div
+                    className={
+                      "section-callout" +
+                      (cikAvailability.has_periodic_filings === false ? " is-warn" : "")
+                    }
+                    style={{ marginBottom: 12 }}
+                  >
+                    {cikAvailability.loading ? (
+                      <>
+                        <LoaderCircle className="spin" size={16} />
+                        <p>Checking SEC 10-Q/10-K disclosure history…</p>
+                      </>
+                    ) : (
+                      <>
+                        {cikAvailability.has_periodic_filings === false ? (
+                          <TriangleAlert size={18} color="#9e2a2b" />
+                        ) : (
+                          <FileCheck2 size={18} />
+                        )}
+                        <p>{cikAvailability.notice}</p>
+                      </>
+                    )}
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -2321,7 +2394,8 @@ export default function Home() {
                 type="submit"
                 disabled={
                   ingestSubmitting ||
-                  (ingestTab === "company" && !chosenCik) ||
+                  (ingestTab === "company" &&
+                    (!chosenCik || cikAvailability?.has_periodic_filings === false)) ||
                   (ingestTab === "sector" && selectedSectors.length === 0)
                 }
               >

@@ -66,7 +66,37 @@ export async function GET(request: Request) {
             sic?: string;
             sicDescription?: string;
             tickers?: string[];
+            filings?: {
+              recent?: {
+                form?: string[];
+                filingDate?: string[];
+                reportDate?: string[];
+              };
+            };
           };
+          const recent = sub.filings?.recent;
+          const forms = recent?.form || [];
+          const filingDates = recent?.filingDate || [];
+          const reportDates = recent?.reportDate || [];
+          const periodicYears: number[] = [];
+          for (let i = 0; i < forms.length; i++) {
+            if (forms[i] === "10-Q" || forms[i] === "10-K") {
+              const yr = Number(String(reportDates[i] || "").slice(0, 4));
+              if (Number.isInteger(yr) && yr >= 1990) periodicYears.push(yr);
+            }
+          }
+          periodicYears.sort((a, b) => a - b);
+          const hasPeriodic = periodicYears.length > 0;
+          const earliestYear = hasPeriodic ? periodicYears[0] : null;
+          const latestYear = hasPeriodic ? periodicYears[periodicYears.length - 1] : null;
+          const latestForm = forms[0] || "";
+          const latestFilingDate = filingDates[0] || "";
+          const companyLabel = sub.name || `CIK ${padded}`;
+          const notice = !hasPeriodic
+            ? `${companyLabel} has no 10-Q or 10-K filings disclosed to the SEC yet${
+                latestForm ? ` (latest SEC filing: ${latestForm} on ${latestFilingDate})` : ""
+              }. Quarterly financial data will be available after its first 10-Q or 10-K.`
+            : `SEC 10-Q/10-K disclosures for ${companyLabel} cover ${earliestYear}–${latestYear}. Getting data as far back as SEC has disclosed.`;
           return Response.json(
             {
               cik: padded,
@@ -74,6 +104,12 @@ export async function GET(request: Request) {
               sic: sub.sic ? String(sub.sic).padStart(4, "0") : "",
               industry: sub.sicDescription || "",
               tickers: sub.tickers || [],
+              has_periodic_filings: hasPeriodic,
+              earliest_report_year: earliestYear,
+              latest_report_year: latestYear,
+              latest_form: latestForm,
+              latest_filing_date: latestFilingDate,
+              notice,
             },
             { headers }
           );

@@ -34,6 +34,45 @@ export async function POST(request: Request) {
     );
   }
   try {
+    const agent = process.env.SEC_USER_AGENT?.trim();
+    if (agent && agent.includes("@")) {
+      try {
+        const subRes = await fetch(`https://data.sec.gov/submissions/CIK${cik}.json`, {
+          headers: { "User-Agent": agent, Accept: "application/json" },
+          cache: "no-store",
+        });
+        if (subRes.ok) {
+          const sub = (await subRes.json()) as {
+            name?: string;
+            filings?: { recent?: { form?: string[]; filingDate?: string[]; reportDate?: string[] } };
+          };
+          const forms = sub.filings?.recent?.form || [];
+          const filingDates = sub.filings?.recent?.filingDate || [];
+          const reportDates = sub.filings?.recent?.reportDate || [];
+          const periodicYears = forms
+            .map((f, i) =>
+              f === "10-Q" || f === "10-K" ? Number(String(reportDates[i] || "").slice(0, 4)) : NaN
+            )
+            .filter((y) => Number.isInteger(y) && y >= 1990)
+            .sort((a, b) => a - b);
+          if (periodicYears.length === 0) {
+            const latestDesc = forms[0]
+              ? ` (latest SEC filing: ${forms[0]} on ${filingDates[0] || "unknown date"})`
+              : "";
+            return Response.json(
+              {
+                error: `${
+                  sub.name || `CIK ${cik}`
+                } has no 10-Q or 10-K filings disclosed to the SEC yet${latestDesc}. Quarterly data will be available after its first 10-Q or 10-K.`,
+              },
+              { status: 422, headers }
+            );
+          }
+        }
+      } catch {
+        // Proceed with GitHub workflow dispatch if SEC precheck times out
+      }
+    }
     const labelText = String(body.label || "").trim() || `CIK ${cik}`;
     const result = await dispatchWorkflow(
       "ingest-company-to-neon.yml",
