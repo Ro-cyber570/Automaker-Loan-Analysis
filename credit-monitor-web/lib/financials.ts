@@ -411,3 +411,134 @@ export function buildReviewMemoMarkdown(
   }
   return lines.filter((line) => line !== undefined).join("\n");
 }
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+export function buildDashboardReportHtml(params: {
+  rows: Row[];
+  allRows: Row[];
+  latest: Row[];
+  rules: Rules;
+  stripCaptive: boolean;
+  start: number;
+  end: number;
+  source: string;
+  sectorMap?: Record<string, string>;
+}): string {
+  const { rows, allRows, latest, rules, stripCaptive, start, end, source, sectorMap } = params;
+  const reviewCount = rows.filter((r) => r.data_status === "review").length;
+  const cleanPct = rows.length ? Math.round(((rows.length - reviewCount) / rows.length) * 100) : 0;
+  const alerts = latest.flatMap((row) =>
+    signals(row, allRows, rules, stripCaptive).map((sig) => ({ ...sig, row }))
+  );
+
+  const companyRowsHtml = latest
+    .map((r) => {
+      const liq = effectiveLiquidity(r, stripCaptive);
+      const count = signals(r, allRows, rules, stripCaptive).length;
+      const safeUrl = /^https?:\/\//i.test(r.filing_url) ? r.filing_url : "#";
+      return `<tr>
+        <td><strong>${escapeHtml(shortName(r.company))}</strong><br><small>${escapeHtml(
+          industryName(r.sic, r.industry, sectorMap)
+        )}${liq.stripped ? " · Industrial" : ""}</small></td>
+        <td>${escapeHtml(r.period_end)}<br><small>FY ${r.fiscal_year} Q${r.fiscal_quarter}</small></td>
+        <td class="num">${escapeHtml(money(liq.cash))}</td>
+        <td class="num">${escapeHtml(money(liq.debt))}</td>
+        <td class="num">${escapeHtml(ratio(liq.coverage))}</td>
+        <td class="num">${escapeHtml(money(r.free_cash_flow_usd_m))}</td>
+        <td>${escapeHtml(r.data_status)}${count ? ` (${count} alert${count > 1 ? "s" : ""})` : ""}</td>
+        <td><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer">SEC Filing</a></td>
+      </tr>`;
+    })
+    .join("\n");
+
+  const alertsHtml = alerts.length
+    ? alerts
+        .map(
+          (a) =>
+            `<li><strong>${escapeHtml(shortName(a.row.company))}</strong> (FY ${
+              a.row.fiscal_year
+            } Q${a.row.fiscal_quarter}) — <em>${escapeHtml(a.title)}</em>: ${escapeHtml(
+              a.detail
+            )}</li>`
+        )
+        .join("\n")
+    : "<li>No screening alerts triggered under current thresholds.</li>";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>CreditScope Financial Monitor Report (FY ${start}–${end})</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #19352e; background: #f5f7f6; margin: 0; padding: 28px; }
+    .wrap { max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #dce5df; border-radius: 10px; padding: 28px; }
+    .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid #dce5df; padding-bottom: 16px; margin-bottom: 20px; }
+    h1 { margin: 0 0 4px; font-size: 26px; }
+    .meta { color: #526761; font-size: 13px; }
+    .print-btn { background: #17654e; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
+    .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
+    .kpi { border: 1px solid #dce5df; border-radius: 8px; padding: 12px 14px; background: #fafcfb; }
+    .kpi span { display: block; font-size: 11px; color: #526761; text-transform: uppercase; letter-spacing: .04em; }
+    .kpi strong { font-size: 22px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { border-bottom: 1px solid #e5ece8; padding: 9px 8px; text-align: left; vertical-align: top; }
+    th { font-size: 11px; text-transform: uppercase; color: #526761; letter-spacing: .04em; background: #f4f7f4; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    small { color: #526761; font-size: 11px; }
+    h2 { font-size: 16px; margin: 22px 0 8px; }
+    ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
+    li { margin-bottom: 4px; }
+    @media print { body { background: #fff; padding: 0; } .wrap { border: 0; padding: 0; } .print-btn { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>CreditScope Financial Monitor Report</h1>
+        <div class="meta">FY ${start}–${end} · ${latest.length} companies · ${rows.length} company-quarters · Source: ${escapeHtml(
+          source
+        )}${stripCaptive ? " · Industrial-only liquidity active" : ""} · Generated ${new Date().toISOString().slice(0, 10)}</div>
+      </div>
+      <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><span>Companies in view</span><strong>${latest.length}</strong></div>
+      <div class="kpi"><span>Company-quarters</span><strong>${rows.length}</strong></div>
+      <div class="kpi"><span>Screening signals</span><strong>${alerts.length}</strong></div>
+      <div class="kpi"><span>Cleared review</span><strong>${cleanPct}%</strong></div>
+    </div>
+    <h2>Latest Company Position</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Company</th>
+          <th>Period</th>
+          <th class="num">Cash</th>
+          <th class="num">Current Debt</th>
+          <th class="num">Cash / Debt</th>
+          <th class="num">Quarterly FCF</th>
+          <th>Status</th>
+          <th>Source</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${companyRowsHtml}
+      </tbody>
+    </table>
+    <h2>Screening Signals (Cash decline &ge; ${rules.cashDecline}%, Coverage &lt; ${rules.coverage}x)</h2>
+    <ul>
+      ${alertsHtml}
+    </ul>
+  </div>
+</body>
+</html>`;
+}

@@ -6,6 +6,7 @@ import { GET as pbidsGet } from "../app/api/powerbi/pbids/route.ts";
 import { POST as ingestCompanyPost } from "../app/api/ingest/company/route.ts";
 import { POST as ingestSectorPost } from "../app/api/ingest/sector/route.ts";
 import {
+  buildDashboardReportHtml,
   buildReviewMemoMarkdown,
   companies,
   csvText,
@@ -108,6 +109,20 @@ test("watchlist normalization, captive strip, basis change guard, and memo expor
   const memo = buildReviewMemoMarkdown(r1, [r1, r2], { cashDecline: 20, coverage: 1 });
   assert.match(memo, /FORD MOTOR CO/);
   assert.match(memo, /segment_partition_debt/);
+
+  const html = buildDashboardReportHtml({
+    rows: [r1, r2],
+    allRows: [r1, r2],
+    latest: [r2],
+    rules: { cashDecline: 20, coverage: 1 },
+    stripCaptive: true,
+    start: 2025,
+    end: 2025,
+    source: "neon",
+  });
+  assert.match(html, /CreditScope Financial Monitor Report/);
+  assert.match(html, /Ford Motor/);
+  assert.match(html, /Industrial-only liquidity active/);
 });
 
 test("audit and ingest API routes enforce strict input validation", async () => {

@@ -44,6 +44,7 @@ import {
 } from "lucide-react";
 import {
   AuditItem,
+  buildDashboardReportHtml,
   buildReviewMemoMarkdown,
   companies,
   csvText,
@@ -148,6 +149,10 @@ export default function Home() {
       Array<{ sic: string; office: string; title: string }>
     >([]),
     [secSectorsLoading, setSecSectorsLoading] = useState(false),
+    [pbitAvailable, setPbitAvailable] = useState<{ available: boolean; filename: string | null }>({
+      available: false,
+      filename: null,
+    }),
     [ingestStart, setIngestStart] = useState(2021),
     [ingestEnd, setIngestEnd] = useState(2025),
     [ingestTopN, setIngestTopN] = useState(5),
@@ -277,6 +282,15 @@ export default function Home() {
   useEffect(() => {
     readData();
     refreshWorkflowHistory();
+    fetch("/api/powerbi/template?check=1", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : { available: false, filename: null }))
+      .then((payload) =>
+        setPbitAvailable({
+          available: Boolean(payload?.available),
+          filename: payload?.filename || null,
+        })
+      )
+      .catch(() => setPbitAvailable({ available: false, filename: null }));
     setSecSectorsLoading(true);
     fetch("/api/sectors", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : { items: [] }))
@@ -618,7 +632,51 @@ export default function Home() {
     a.download = `creditscope-${start}-${end}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    setToast(`Exported ${rows.length} company-quarter rows.`);
+    setToast(`Exported ${rows.length} company-quarter rows (CSV).`);
+  };
+  const exportJsonData = () => {
+    const payload = JSON.stringify(
+      {
+        source: data?.source || "neon",
+        captured_at: data?.captured_at || null,
+        fiscal_years: { start, end },
+        row_count: rows.length,
+        rows,
+      },
+      null,
+      2
+    );
+    const url = URL.createObjectURL(
+        new Blob([payload], { type: "application/json;charset=utf-8" })
+      ),
+      a = document.createElement("a");
+    a.href = url;
+    a.download = `creditscope-${start}-${end}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast(`Exported ${rows.length} company-quarter rows (JSON).`);
+  };
+  const exportHtmlReport = () => {
+    const html = buildDashboardReportHtml({
+      rows,
+      allRows: all,
+      latest,
+      rules,
+      stripCaptive,
+      start,
+      end,
+      source: data?.source || "neon",
+      sectorMap: secSectorMap,
+    });
+    const url = URL.createObjectURL(
+        new Blob([html], { type: "text/html;charset=utf-8" })
+      ),
+      a = document.createElement("a");
+    a.href = url;
+    a.download = `creditscope-report-${start}-${end}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast("Downloaded standalone dashboard report (.html).");
   };
   const exportMemo = (row: Row, format: "md" | "json") => {
     const content =
@@ -1983,36 +2041,45 @@ export default function Home() {
             GitHub Actions secrets do not automatically connect this website to
             Neon. Your connection string is never sent to the browser.
           </p>
-          <p>
-            Power BI Desktop connects directly to{" "}
-            <code>public.v_watchlist_financials</code> and{" "}
-            <code>public.v_sector_financials</code> in Neon. Native{" "}
-            <code>.pbix</code> binaries are compiled only by Power BI Desktop,
-            so you can download a credential-free <code>.pbids</code> data
-            source, a ready-to-paste Power Query (<code>.pq</code>) script, or
-            the filtered dataset as <code>.csv</code>:
+          <h3>1. As-is report download</h3>
+          <p style={{ marginBottom: 8 }}>
+            Download a ready-to-view report with KPIs, tables, alerts, and SEC
+            filing links:
           </p>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "10px 0 14px" }}>
-            {data?.source === "neon" && (
-              <>
-                <a
-                  className="button button-green"
-                  href="/api/powerbi/pbids"
-                  download="creditscope-neon.pbids"
-                >
-                  <ArrowDownToLine size={15} />
-                  Download .pbids (Power BI)
-                </a>
-                <a
-                  className="button button-white"
-                  href="/api/powerbi/pbids?format=pq"
-                  download="creditscope-powerquery.pq"
-                >
-                  <ArrowDownToLine size={15} />
-                  Download Power Query (.pq)
-                </a>
-              </>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+            <button
+              type="button"
+              className="button button-green"
+              onClick={exportHtmlReport}
+              disabled={!rows.length}
+            >
+              <ArrowDownToLine size={15} />
+              Download report as-is (.html / Print PDF)
+            </button>
+            {pbitAvailable.available ? (
+              <a
+                className="button button-white"
+                href="/api/powerbi/template"
+                download={pbitAvailable.filename || "creditscope-report.pbit"}
+              >
+                <ArrowDownToLine size={15} />
+                Download Power BI Report ({pbitAvailable.filename})
+              </a>
+            ) : (
+              <span style={{ fontSize: 12, color: "var(--muted)", alignSelf: "center" }}>
+                Power BI Desktop template (<code>.pbit</code>) not bundled yet —
+                save one to <code>credit-monitor-web/public/creditscope-report.pbit</code> to
+                enable <code>.pbit</code> downloads.
+              </span>
             )}
+          </div>
+          <h3>2. Data file &amp; Power BI connection</h3>
+          <p style={{ marginBottom: 8 }}>
+            Download raw filtered observations or connect Power BI Desktop
+            directly to Neon (<code>public.v_watchlist_financials</code> &amp;{" "}
+            <code>public.v_sector_financials</code>):
+          </p>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "8px 0 14px" }}>
             <button
               type="button"
               className="button button-white"
@@ -2020,8 +2087,37 @@ export default function Home() {
               disabled={!rows.length}
             >
               <ArrowDownToLine size={15} />
-              Export filtered CSV
+              Download data (.csv)
             </button>
+            <button
+              type="button"
+              className="button button-white"
+              onClick={exportJsonData}
+              disabled={!rows.length}
+            >
+              <ArrowDownToLine size={15} />
+              Download data (.json)
+            </button>
+            {data?.source === "neon" && (
+              <>
+                <a
+                  className="button button-white"
+                  href="/api/powerbi/pbids"
+                  download="creditscope-neon.pbids"
+                >
+                  <ArrowDownToLine size={15} />
+                  Power BI connection (.pbids)
+                </a>
+                <a
+                  className="button button-white"
+                  href="/api/powerbi/pbids?format=pq"
+                  download="creditscope-powerquery.pq"
+                >
+                  <ArrowDownToLine size={15} />
+                  Power Query (.pq)
+                </a>
+              </>
+            )}
           </div>
           <div className="section-callout">
             <TriangleAlert size={20} />
