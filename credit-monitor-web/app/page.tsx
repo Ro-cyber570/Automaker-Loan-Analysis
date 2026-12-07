@@ -3086,6 +3086,7 @@ function TrendTooltip({
   metric: Metric;
 }) {
   if (!active || !point) return null;
+  const hasMissing = companies.some((company) => typeof point[company.cik] !== "number");
   return (
     <div className="financial-tooltip">
       <strong>{String(point.period)}</strong>
@@ -3104,7 +3105,9 @@ function TrendTooltip({
           </div>
         );
       })}
-      <small>{"\u2014"} No reported value for this period</small>
+      {hasMissing && (
+        <small>{"\u2014"} No reported value for this period</small>
+      )}
     </div>
   );
 }
@@ -3344,9 +3347,19 @@ function CompanyTable({
           </tbody>
         </table>
       </div>
-      <div className="panel-footnote missing-value-note">
-        <span aria-hidden="true">—</span> Metric unavailable. Hover or focus the dash for details.
-      </div>
+      {table.some((r) => {
+        const liq = effectiveLiquidity(r, stripCaptive);
+        return (
+          liq.cash == null ||
+          liq.debt == null ||
+          liq.coverage == null ||
+          r.free_cash_flow_usd_m == null
+        );
+      }) && (
+        <div className="panel-footnote missing-value-note">
+          <span aria-hidden="true">—</span> Metric unavailable. Hover or focus the dash for details.
+        </div>
+      )}
     </section>
   );
 }
