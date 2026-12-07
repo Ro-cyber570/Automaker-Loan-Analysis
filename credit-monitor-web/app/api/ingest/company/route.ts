@@ -1,0 +1,53 @@
+import { dispatchWorkflow } from "../../../../lib/github.server.ts";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+const headers = { "Cache-Control": "private, no-store" };
+
+export async function POST(request: Request) {
+  let body: { cik?: string; start_year?: number; end_year?: number };
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "Invalid JSON payload." }, { status: 400, headers });
+  }
+  const cikRaw = String(body.cik || "").trim();
+  if (!/^\d{1,10}$/.test(cikRaw)) {
+    return Response.json({ error: "Provide a valid 1-10 digit SEC CIK." }, { status: 400, headers });
+  }
+  const cik = cikRaw.padStart(10, "0");
+  const currentYear = new Date().getUTCFullYear();
+  const startYear = Number(body.start_year ?? Math.max(2021, currentYear - 4));
+  const endYear = Number(body.end_year ?? currentYear);
+  if (
+    !Number.isInteger(startYear) ||
+    !Number.isInteger(endYear) ||
+    startYear < 2009 ||
+    endYear > currentYear ||
+    startYear > endYear ||
+    endYear - startYear > 5
+  ) {
+    return Response.json(
+      { error: "Choose a valid fiscal-year window (max 5 years, from 2009 through current year)." },
+      { status: 400, headers }
+    );
+  }
+  try {
+    const result = await dispatchWorkflow("ingest-company-to-neon.yml", "Company request", {
+      cik,
+      start_year: String(startYear),
+      end_year: String(endYear),
+    });
+    return Response.json(
+      { ...result, cik, status: "queued" },
+      { status: 202, headers }
+    );
+  } catch (err) {
+    const status = (err as Error & { status?: number }).status || 503;
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Unable to dispatch company ingestion." },
+      { status, headers }
+    );
+  }
+}

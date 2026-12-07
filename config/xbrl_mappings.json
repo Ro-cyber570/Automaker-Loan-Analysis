@@ -1,0 +1,257 @@
+{
+  "version": "sector-v5",
+  "revenue_tags": [
+    "Revenues",
+    "SalesRevenueNet",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax"
+  ],
+  "revenue_labels": [
+    "totalrevenues",
+    "totalrevenue",
+    "totalnetsales",
+    "netsales",
+    "netrevenues",
+    "netrevenue",
+    "revenues",
+    "revenue",
+    "salesandrevenues",
+    "salesandrevenue",
+    "totalsalesandrevenues",
+    "sales"
+  ],
+  "cash_rules": {
+    "standard_tags": [
+      {
+        "tag": "CashAndCashEquivalentsAtCarryingValue",
+        "basis": "cash_and_equivalents"
+      },
+      {
+        "tag": "Cash",
+        "basis": "cash_narrow"
+      }
+    ],
+    "cik_overrides": {
+      "93410": {
+        "type": "label_match_tag",
+        "tag": "CashAndCashEquivalentsExcludingTimeDeposits",
+        "plabel": "cashandcashequivalents",
+        "basis": "cash_excl_time_deposits"
+      },
+      "75362": {
+        "type": "segment_sum_cf_crosscheck",
+        "tag": "CashAndCashEquivalentsAtCarryingValue",
+        "segments": [
+          "BusinessSegments=FinancialServices;",
+          "BusinessSegments=TruckPartsAndOther;"
+        ],
+        "industrial_segment": "BusinessSegments=TruckPartsAndOther;",
+        "cf_tag": "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
+        "cf_plabel": "cashandcashequivalentsatendofperiod",
+        "basis": "segment_sum_cash"
+      }
+    }
+  },
+  "ocf_tags": [
+    {
+      "tag": "NetCashProvidedByUsedInOperatingActivities",
+      "basis": "ocf_total"
+    },
+    {
+      "tag": "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+      "basis": "ocf_continuing_ops"
+    }
+  ],
+  "capex_tags": [
+    {
+      "tag": "PaymentsToAcquirePropertyPlantAndEquipment",
+      "basis": "capex_ppe"
+    },
+    {
+      "tag": "PaymentsToAcquireProductiveAssets",
+      "basis": "capex_productive_assets"
+    },
+    {
+      "tag": "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+      "basis": "capex_other_ppe"
+    },
+    {
+      "tag": "PaymentsToAcquireOilAndGasPropertyAndEquipment",
+      "basis": "capex_oil_and_gas"
+    },
+    {
+      "tag": "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
+      "basis": "capex_ppe_and_intangibles"
+    }
+  ],
+  "debt_rules": {
+    "total_tags": [
+      "DebtCurrent",
+      "LongTermDebtAndShortTermBorrowingsCurrent"
+    ],
+    "total_labels": [
+      "totalcurrentdebt",
+      "totaldebtpayablewithinoneyear",
+      "shorttermborrowingsandcurrentportionoflongtermdebt",
+      "shorttermdebtandcurrentportionoflongtermdebt"
+    ],
+    "additive_tags": [
+      "ShortTermBorrowings",
+      "LongTermDebtCurrent",
+      "LongTermDebtAndCapitalLeaseObligationsCurrent",
+      "LongTermDebtAndFinanceLeasesCurrent",
+      "CommercialPaper",
+      "NotesPayableCurrent"
+    ],
+    "non_debt_current_liability_tags": [
+      "AccountsPayableCurrent",
+      "AccountsPayableAndAccruedLiabilitiesCurrent",
+      "AccountsPayableAndOtherAccruedLiabilitiesCurrent",
+      "AccruedLiabilitiesCurrent",
+      "AccruedAndOtherCurrentLiabilities",
+      "EmployeeRelatedLiabilitiesCurrent",
+      "AccruedIncomeTaxesCurrent",
+      "AccrualForTaxesOtherThanIncomeTaxesCurrent",
+      "TaxesPayableCurrent",
+      "ContractWithCustomerLiabilityCurrent",
+      "OperatingLeaseLiabilityCurrent",
+      "DeferredRevenueCurrent",
+      "DividendsPayableCurrent",
+      "InterestPayableCurrent",
+      "OtherLiabilitiesCurrent",
+      "OtherAccruedLiabilitiesCurrent",
+      "AccruedRebatesReturnsAndPromotions",
+      "AccruedSalariesCurrent",
+      "RestructuringReserveCurrent",
+      "ProductWarrantyAccrualClassifiedCurrent",
+      "LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent"
+    ],
+    "ambiguous_other_liability_tags": [
+      "AccountsPayableAndOtherAccruedLiabilitiesCurrent",
+      "AccruedAndOtherCurrentLiabilities",
+      "OtherLiabilitiesCurrent",
+      "OtherAccruedLiabilitiesCurrent"
+    ],
+    "embedded_debt_label_keywords": [
+      "debt",
+      "borrow",
+      "commercialpaper",
+      "notespayable",
+      "creditfacilit",
+      "revolving",
+      "longtermdebt",
+      "shorttermdebt",
+      "financelease"
+    ],
+    "ignored_asset_debt_tags": [
+      "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+      "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+      "MarketableSecuritiesCurrent"
+    ],
+    "asset_boundary_tags": [
+      "Assets",
+      "AssetsCurrent",
+      "AssetsNoncurrent"
+    ],
+    "partitions": {
+      "37996": {
+        "segment_pairs": [
+          [
+            "BusinessSegments=CompanyExcludingFordCredit;",
+            "BusinessSegments=FordCredit;"
+          ],
+          [
+            "BusinessSegments=CompanyExcludingFordCredit;ConsolidationItems=OperatingSegments;",
+            "BusinessSegments=FordCredit;ConsolidationItems=OperatingSegments;"
+          ]
+        ],
+        "industrial_members": [
+          "BusinessSegments=CompanyExcludingFordCredit;",
+          "BusinessSegments=CompanyExcludingFordCredit;ConsolidationItems=OperatingSegments;"
+        ],
+        "captive_members": [
+          "BusinessSegments=FordCredit;",
+          "BusinessSegments=FordCredit;ConsolidationItems=OperatingSegments;"
+        ],
+        "other_liability_tags": [
+          "AccountsPayableAndAccruedLiabilitiesCurrent",
+          "OtherLiabilitiesCurrent"
+        ]
+      },
+      "1467858": {
+        "segment_pairs": [
+          [
+            "BusinessGroup=Automotive;",
+            "BusinessGroup=GmFinancial;"
+          ]
+        ],
+        "industrial_members": [
+          "BusinessGroup=Automotive;"
+        ],
+        "captive_members": [
+          "BusinessGroup=GmFinancial;"
+        ],
+        "other_liability_tags": [
+          "AccountsPayableCurrent",
+          "AccruedLiabilitiesCurrent"
+        ]
+      }
+    },
+    "balance_checks": {
+      "93410": {
+        "debt_tags": [
+          "ShortTermBorrowings"
+        ],
+        "other_tags": [
+          "AccountsPayableCurrent",
+          "AccruedLiabilitiesCurrent",
+          "AccruedIncomeTaxesCurrent",
+          "AccrualForTaxesOtherThanIncomeTaxesCurrent"
+        ]
+      },
+      "200406": {
+        "debt_tags": [
+          "ShortTermBorrowings"
+        ],
+        "other_tags": [
+          "AccountsPayableCurrent",
+          "AccruedLiabilitiesCurrent",
+          "AccruedRebatesReturnsAndPromotions",
+          "EmployeeRelatedLiabilitiesCurrent",
+          "AccruedIncomeTaxesCurrent"
+        ]
+      },
+      "1551152": {
+        "debt_tags": [
+          "ShortTermBorrowings",
+          "LongTermDebtAndCapitalLeaseObligationsCurrent"
+        ],
+        "other_tags": [
+          "AccountsPayableAndAccruedLiabilitiesCurrent"
+        ]
+      },
+      "1510295": {
+        "debt_tags": [
+          "LongTermDebtAndCapitalLeaseObligationsCurrent"
+        ],
+        "other_tags": [
+          "AccountsPayableCurrent",
+          "EmployeeRelatedLiabilitiesCurrent",
+          "TaxesPayableCurrent",
+          "OperatingLeaseLiabilityCurrent",
+          "OtherLiabilitiesCurrent"
+        ]
+      },
+      "1318605": {
+        "debt_tags": [
+          "LongTermDebtAndFinanceLeasesCurrent"
+        ],
+        "other_tags": [
+          "AccountsPayableCurrent",
+          "AccruedAndOtherCurrentLiabilities",
+          "ContractWithCustomerLiabilityCurrent"
+        ]
+      }
+    }
+  }
+}

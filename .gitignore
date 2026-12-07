@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.sector-cache/
+output/
+selected-data/
+.env*
+credit-monitor-web/AGENTS.md
+credit-monitor-web/CLAUDE.md

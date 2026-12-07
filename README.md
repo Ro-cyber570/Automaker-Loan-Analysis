@@ -44,6 +44,16 @@ A second check compares resolved standard financial concepts with Company Facts 
 
 Blocking checks include conflicting resolved revenue, missing selected quarters, duplicate keys, inconsistent reporting dates, negative balances, API disagreements, altered CSV checksums, incorrect annual membership, and failed cash-flow or coverage arithmetic. The loader repeats the artifact checks before any database write. Negative quarterly capital spending and unresolved metric mappings are review flags. Review rows can be loaded with their NULLs and status fields so the dashboard can show data availability explicitly.
 
+## Resolving missing metrics
+
+Sector-v4 adds filing-specific recovery for Chevron cash excluding time deposits, PACCAR cash split between Truck/Parts/Other and Financial Services, and reconciled current borrowing balances for Chevron, Johnson & Johnson, AbbVie, Marathon Petroleum and Tesla. The cash definitions and exact source concepts remain in the existing source-tag fields. PACCAR's component sum must match the consolidated cash-flow statement's explicitly labeled ending cash and cash equivalents. Debt components must reconcile exactly to the other current-liability balances in the same filing. A reported total continues to take priority.
+
+Each missing cash, debt, operating-cash-flow YTD or capital-spending YTD input now has an entry in validation.json under recovery_queue. Entries give the company, accession, reporting date, field, review explanation and filing link. Candidate evidence includes source tag, label, taxonomy, report, statement line, USD amounts and business/entity scope. An undimensioned candidate with an empty values list means that the presentation line exists but the required fact was unavailable under that period and duration. The queue identifies the evidence needed for the next mapping extension.
+
+Candidate evidence supports a review decision. A segment, restricted-cash amount, or combined investment-spending figure requires a definition and scope check before being used in a consolidated metric. Some issuers combine capital spending with investments or use an unclassified balance sheet. Those cases can require the full filing and its debt or cash-flow notes, including XBRL contexts and calculation relationships. Broader reported amounts should retain their own definitions before a comparable metric is derived.
+
+Local testing on 120 selected FY2024–FY2025 company-quarters increased cash coverage from 106 to 120 and current-debt coverage from 69 to 105. Rows flagged for review decreased from 71 to 35. These comparisons use sector-v3 as the baseline and the local SEC bulk records, without a new Company Facts cross-check. Run a fresh extraction after publishing sector-v4 to measure coverage across the entire requested five-year population. This changes the dataset signature and reuses the established extraction, validation and transactional Neon load process.
+
 ## Artifacts
 
 The source run uploads these files for seven days.
@@ -54,7 +64,7 @@ The source run uploads these files for seven days.
 - `validation.json` gives row counts, mapping-review counts and blocking errors.
 - `manifest.json` records the inputs, selection methodology, source URLs and CSV checksums.
 
-In sector-v2, validation.json includes metric_coverage by SIC. Compare each field’s available count with the selected row count before comparing peer groups. The versioned dataset signature requests a fresh extraction on the next automatic load.
+validation.json includes metric_coverage by SIC. Compare each field’s available count with the selected row count before comparing peer groups. The versioned dataset signature requests a fresh extraction on the next automatic load.
 
 The first extraction scans historical SEC quarterly bulk datasets, including adjacent calendar years needed for fiscal calendars. It can download several gigabytes and take substantially longer than the original three-company run. Later matching requests can skip extraction after the loaded values reconcile. Changing industries, years or top-N changes the dataset signature.
 

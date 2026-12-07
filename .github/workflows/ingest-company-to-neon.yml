@@ -1,0 +1,51 @@
+name: Ingest single company to Neon
+run-name: ${{ inputs.request_id || format('Ingest company {0}', inputs.cik) }}
+on:
+  workflow_dispatch:
+    inputs:
+      cik:
+        description: SEC CIK (1-10 digits)
+        type: string
+        required: true
+      start_year:
+        description: First fiscal year
+        type: string
+        required: true
+        default: '2021'
+      end_year:
+        description: Last fiscal year
+        type: string
+        required: true
+        default: '2026'
+      request_id:
+        description: Optional correlation ID for dashboard polling
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: company-neon-ingest-${{ inputs.cik }}
+  cancel-in-progress: false
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'psycopg[binary]==3.2.13'
+      - name: Run Python pipeline tests
+        run: python -m unittest discover -s tests -v
+      - name: Fetch SEC companyfacts and upsert to Neon
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          CIK: ${{ inputs.cik }}
+          START_YEAR: ${{ inputs.start_year }}
+          END_YEAR: ${{ inputs.end_year }}
+        shell: bash
+        run: >-
+          python scripts/ingest_company.py
+          --cik "$CIK" --start-year "$START_YEAR" --end-year "$END_YEAR"

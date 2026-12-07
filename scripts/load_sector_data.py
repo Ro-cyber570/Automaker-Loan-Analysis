@@ -16,6 +16,7 @@ import sector_financials as data
 WORKFLOW = "Sector quarterly financials"
 ARTIFACT = "sector-financials"
 BRANCH = "main"
+MIGRATIONS_PATH = Path(__file__).resolve().parents[1] / "sql" / "migrations.sql"
 
 
 class Redirect(HTTPRedirectHandler):
@@ -129,13 +130,116 @@ def already_loaded(url, settings):
             return len(rows) == previous[0] and data.row_digest(rows) == previous[1]
 
 
-def load(url, settings, rows, manifest, run):
+def apply_migrations(cur):
+    if MIGRATIONS_PATH.exists():
+        cur.execute(MIGRATIONS_PATH.read_text(encoding="utf8"))
+
+
+def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds"):
+    from psycopg import sql
+
+    fact_cols = [
+        "cik", "company", "sic", "industry", "fiscal_year", "fiscal_quarter",
+        "period_end", "accession", "filing_date", "filing_url",
+        "cash_usd_m", "current_debt_usd_m", "cash_to_current_debt",
+        "industrial_cash_usd_m", "industrial_current_debt_usd_m", "captive_finance_current_debt_usd_m",
+        "ocf_ytd_usd_m", "capex_ytd_usd_m", "ocf_quarter_usd_m", "capex_quarter_usd_m", "free_cash_flow_usd_m",
+        "cash_source_tag", "debt_source_tags", "ocf_source_tag", "capex_source_tag",
+        "cash_basis", "debt_basis", "ocf_basis", "capex_basis",
+        "api_verified_fields", "data_status", "review",
+    ]
+    all_cols = fact_cols + ["source_mode", "source_run_id"]
+    dedup = {}
+    for row in rows:
+        dedup[(row["cik"], row["fiscal_year"], row["fiscal_quarter"])] = tuple(
+            row[c] for c in fact_cols
+        ) + (source_mode, run_id)
+    pk = {"cik", "fiscal_year", "fiscal_quarter"}
+    updates = sql.SQL(", ").join(
+        sql.SQL("{}=EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c))
+        for c in all_cols
+        if c not in pk
+    )
+    stmt = sql.SQL(
+        "INSERT INTO public.company_quarterly_facts ({}) VALUES ({}) "
+        "ON CONFLICT (cik, fiscal_year, fiscal_quarter) DO UPDATE SET {}, loaded_at=now()"
+    ).format(
+        sql.SQL(", ").join(map(sql.Identifier, all_cols)),
+        sql.SQL(", ").join(sql.Placeholder() for _ in all_cols),
+        updates,
+    )
+    cur.executemany(stmt, list(dedup.values()))
+
+
+def create_reporting_views(cur):
+    cur.execute(
+        "CREATE OR REPLACE VIEW public.v_sector_financials AS "
+        "SELECT * FROM public.sector_financials WHERE is_selected"
+    )
+    cur.execute(
+        """
+        CREATE OR REPLACE VIEW public.v_watchlist_financials AS
+        SELECT
+          q.sic,
+          q.industry,
+          COALESCE(m.ranking_year, q.fiscal_year) AS ranking_year,
+          m.revenue_rank,
+          q.company,
+          q.cik,
+          q.fiscal_year,
+          q.fiscal_quarter,
+          q.period_end,
+          q.accession,
+          q.filing_date,
+          q.filing_url,
+          m.annual_revenue_usd_m,
+          m.revenue_tag,
+          m.revenue_source_accession,
+          m.revenue_filing_date,
+          m.revenue_source_url,
+          q.cash_usd_m,
+          q.current_debt_usd_m,
+          q.cash_to_current_debt,
+          q.industrial_cash_usd_m,
+          q.industrial_current_debt_usd_m,
+          q.captive_finance_current_debt_usd_m,
+          q.ocf_ytd_usd_m,
+          q.capex_ytd_usd_m,
+          q.ocf_quarter_usd_m,
+          q.capex_quarter_usd_m,
+          q.free_cash_flow_usd_m,
+          q.cash_source_tag,
+          q.debt_source_tags,
+          q.ocf_source_tag,
+          q.capex_source_tag,
+          q.cash_basis,
+          q.debt_basis,
+          q.ocf_basis,
+          q.capex_basis,
+          q.api_verified_fields,
+          q.data_status,
+          q.review,
+          q.source_mode,
+          (m.cik IS NOT NULL) AS is_selected,
+          q.source_run_id,
+          q.loaded_at
+        FROM public.company_quarterly_facts AS q
+        LEFT JOIN public.sector_annual_membership AS m
+          ON m.sic = q.sic
+         AND m.ranking_year = q.fiscal_year
+         AND m.cik = q.cik
+         AND m.is_selected
+        """
+    )
+
+
+def load(url, settings, rows, manifest, run, validation=None, rankings=None):
     import psycopg
     from psycopg import sql
 
     integers = {"ranking_year", "revenue_rank", "fiscal_year", "fiscal_quarter"}
     dates = {"period_end", "filing_date", "revenue_filing_date"}
-    numerics = set(data.MONEY) | {"cash_to_current_debt"}
+    numerics = set(data.ALL_MONEY) | {"cash_to_current_debt"}
     definitions = []
     for name in data.FIELDS:
         kind = (
@@ -168,10 +272,15 @@ def load(url, settings, rows, manifest, run):
     statement = sql.SQL(
         "INSERT INTO public.sector_financials ({}) VALUES ({}) ON CONFLICT (sic,ranking_year,cik,fiscal_quarter) DO UPDATE SET {},loaded_at=now()"
     ).format(identifiers, sql.SQL(", ").join(sql.Placeholder() for _ in columns), updates)
+    sig = data.signature(settings)
     values = [
-        tuple(row[k] for k in data.FIELDS) + (True, run["id"], data.signature(settings))
+        tuple(row[k] for k in data.FIELDS) + (True, run["id"], sig)
         for row in rows
     ]
+    sic_by_accession = {row["accession"]: row["sic"] for row in rows}
+    validation = validation or {}
+    recovery_items = validation.get("recovery_queue", [])
+    coverage_json = json.dumps(validation.get("metric_coverage", {}))
     with psycopg.connect(url, sslmode="require", connect_timeout=30) as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout='120s'")
@@ -183,8 +292,9 @@ def load(url, settings, rows, manifest, run):
                 )
             )
             cur.execute(
-                "CREATE TABLE IF NOT EXISTS public.sector_dataset_loads (signature text PRIMARY KEY, config jsonb NOT NULL, row_count integer NOT NULL,data_digest text NOT NULL,source_run_id bigint NOT NULL,manifest jsonb NOT NULL,loaded_at timestamptz NOT NULL DEFAULT now())"
+                "CREATE TABLE IF NOT EXISTS public.sector_dataset_loads (signature text PRIMARY KEY, config jsonb NOT NULL, row_count integer NOT NULL,data_digest text NOT NULL,source_run_id bigint NOT NULL,manifest jsonb NOT NULL,metric_coverage jsonb,loaded_at timestamptz NOT NULL DEFAULT now())"
             )
+            apply_migrations(cur)
             # Retain old observations while changing which annual companies belong to the current top-N view.
             cur.execute(
                 "UPDATE public.sector_financials SET is_selected=false,revenue_rank=NULL WHERE sic=ANY(%s) AND ranking_year BETWEEN %s AND %s",
@@ -201,21 +311,85 @@ def load(url, settings, rows, manifest, run):
                     "Neon readback differs from the validated dataset. Transaction will roll back."
                 )
             cur.execute(
-                "INSERT INTO public.sector_dataset_loads(signature,config,row_count,data_digest,source_run_id,manifest) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(signature) DO UPDATE SET config=EXCLUDED.config,row_count=EXCLUDED.row_count,data_digest=EXCLUDED.data_digest,source_run_id=EXCLUDED.source_run_id,manifest=EXCLUDED.manifest,loaded_at=now()",
+                "INSERT INTO public.sector_dataset_loads(signature,config,row_count,data_digest,source_run_id,manifest,metric_coverage) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT(signature) DO UPDATE SET config=EXCLUDED.config,row_count=EXCLUDED.row_count,data_digest=EXCLUDED.data_digest,source_run_id=EXCLUDED.source_run_id,manifest=EXCLUDED.manifest,metric_coverage=EXCLUDED.metric_coverage,loaded_at=now()",
                 (
-                    data.signature(settings),
+                    sig,
                     json.dumps(settings),
                     len(rows),
                     digest,
                     run["id"],
                     json.dumps(manifest),
+                    coverage_json,
                 ),
             )
-            cur.execute(
-                "CREATE OR REPLACE VIEW public.v_sector_financials AS SELECT * FROM public.sector_financials WHERE is_selected"
-            )
+            cur.execute("DELETE FROM public.sector_audit_queue WHERE dataset_signature=%s", (sig,))
+            if recovery_items:
+                cur.executemany(
+                    """
+                    INSERT INTO public.sector_audit_queue (
+                      dataset_signature, sic, cik, company, accession, period_end,
+                      field, filing_url, review, next_step, candidates
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (dataset_signature, accession, field) DO UPDATE SET
+                      sic=EXCLUDED.sic, company=EXCLUDED.company, period_end=EXCLUDED.period_end,
+                      filing_url=EXCLUDED.filing_url, review=EXCLUDED.review,
+                      next_step=EXCLUDED.next_step, candidates=EXCLUDED.candidates, loaded_at=now()
+                    """,
+                    [
+                        (
+                            sig,
+                            sic_by_accession.get(item["accession"], ""),
+                            item["cik"],
+                            item["company"],
+                            item["accession"],
+                            item["period_end"],
+                            item["field"],
+                            item["filing_url"],
+                            item["review"],
+                            item["next_step"],
+                            json.dumps(item.get("candidates", [])),
+                        )
+                        for item in recovery_items
+                    ],
+                )
+            upsert_company_quarterly_facts(cur, rows, run["id"], source_mode="sector_fsds")
+            if rankings:
+                cur.execute(
+                    "UPDATE public.sector_annual_membership SET is_selected=false, revenue_rank=NULL "
+                    "WHERE sic=ANY(%s) AND ranking_year BETWEEN %s AND %s",
+                    (settings["sic_codes"], settings["start_year"], settings["end_year"]),
+                )
+                cur.executemany(
+                    """
+                    INSERT INTO public.sector_annual_membership (
+                      sic, industry, ranking_year, cik, company, revenue_rank,
+                      annual_revenue_usd_m, revenue_tag, revenue_source_accession,
+                      revenue_filing_date, revenue_source_url, is_selected,
+                      dataset_signature, source_run_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s)
+                    ON CONFLICT (sic, ranking_year, cik) DO UPDATE SET
+                      industry=EXCLUDED.industry, company=EXCLUDED.company,
+                      revenue_rank=EXCLUDED.revenue_rank, annual_revenue_usd_m=EXCLUDED.annual_revenue_usd_m,
+                      revenue_tag=EXCLUDED.revenue_tag, revenue_source_accession=EXCLUDED.revenue_source_accession,
+                      revenue_filing_date=EXCLUDED.revenue_filing_date, revenue_source_url=EXCLUDED.revenue_source_url,
+                      is_selected=true, dataset_signature=EXCLUDED.dataset_signature,
+                      source_run_id=EXCLUDED.source_run_id, loaded_at=now()
+                    """,
+                    [
+                        (
+                            r["sic"], r["industry"], int(r["ranking_year"]), r["cik"], r["company"],
+                            int(r["revenue_rank"]), r["annual_revenue_usd_m"], r["revenue_tag"],
+                            r["revenue_source_accession"], r["revenue_filing_date"],
+                            r["revenue_source_url"], sig, run["id"],
+                        )
+                        for r in rankings
+                    ],
+                )
+            create_reporting_views(cur)
     data.note(
-        f"Committed and reconciled {len(rows)} rows in public.sector_financials. Power BI can use public.v_sector_financials. Metric-review rows: {sum(r['data_status']=='review' for r in rows)}."
+        f"Committed and reconciled {len(rows)} rows in public.sector_financials (audit queue: {len(recovery_items)} items). Power BI can use public.v_sector_financials. Metric-review rows: {sum(r['data_status']=='review' for r in rows)}."
     )
 
 
@@ -344,7 +518,11 @@ def main():
             + " and uncheck preview_only to load this exact source."
         )
         return
-    load(url, settings, rows, manifest, selected)
+    validation = json.loads((folder / "validation.json").read_text(encoding="utf8"))
+    with (folder / "annual-rankings.csv").open(encoding="utf8", newline="") as handle:
+        import csv as _csv
+        rankings = list(_csv.DictReader(handle))
+    load(url, settings, rows, manifest, selected, validation=validation, rankings=rankings)
 
 
 if __name__ == "__main__":

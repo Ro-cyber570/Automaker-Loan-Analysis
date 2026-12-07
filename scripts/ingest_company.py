@@ -1,0 +1,382 @@
+"""Ingest a single company's quarterly history from SEC submissions & companyfacts into Neon."""
+
+import argparse
+import json
+import os
+import re
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import load_sector_data as loader
+import sector_financials as data
+
+
+def _extract_recent_filings(submissions):
+    """Collect 10-K and 10-Q filings metadata from SEC submissions JSON."""
+    recent = submissions.get("filings", {}).get("recent", {})
+    forms = recent.get("form", [])
+    accessions = recent.get("accessionNumber", [])
+    filing_dates = recent.get("filingDate", [])
+    report_dates = recent.get("reportDate", [])
+    filings = []
+    for form, accn, filed, report in zip(forms, accessions, filing_dates, report_dates):
+        if form in ("10-K", "10-Q") and accn and filed and report:
+            filings.append(
+                {
+                    "form": form,
+                    "accession": accn,
+                    "filing_date": filed,
+                    "period_end": report,
+                }
+            )
+    return filings
+
+
+def _period_quarter_from_facts(concepts, accession, period_end, form):
+    if form == "10-K":
+        return 4
+    for tag in data.OCF_TAGS:
+        for item in concepts.get(tag, {}).get("units", {}).get("USD", []):
+            if item.get("accn") == accession and item.get("end") == period_end and item.get("start"):
+                days = (date.fromisoformat(period_end) - date.fromisoformat(item["start"])).days
+                if 50 <= days <= 125:
+                    return 1
+                if 140 <= days <= 215:
+                    return 2
+                if 230 <= days <= 305:
+                    return 3
+    # Fallback to calendar month when duration isn't on OCF
+    month = date.fromisoformat(period_end).month
+    if month in (1, 2, 3):
+        return 1
+    if month in (4, 5, 6):
+        return 2
+    if month in (7, 8, 9):
+        return 3
+    return None
+
+
+def _instant_fact(concepts, tag, accession, period_end):
+    vals = {
+        Decimal(str(v["val"]))
+        for v in concepts.get(tag, {}).get("units", {}).get("USD", [])
+        if v.get("accn") == accession and v.get("end") == period_end and v.get("start") is None
+    }
+    if len(vals) == 1:
+        return next(iter(vals))
+    return None
+
+
+def _ytd_fact(concepts, tag, accession, period_end, quarter):
+    min_days, max_days = {1: (50, 125), 2: (140, 215), 3: (230, 305), 4: (300, 400)}[quarter]
+    vals = set()
+    for v in concepts.get(tag, {}).get("units", {}).get("USD", []):
+        if v.get("accn") != accession or v.get("end") != period_end or not v.get("start"):
+            continue
+        days = (date.fromisoformat(period_end) - date.fromisoformat(v["start"])).days
+        if min_days <= days <= max_days:
+            vals.add(Decimal(str(v["val"])))
+    if len(vals) == 1:
+        return next(iter(vals))
+    return None
+
+
+def _resolve_cash_companyfacts(concepts, cik, accession, period_end):
+    for entry in data.CASH_ENTRIES:
+        val = _instant_fact(concepts, entry["tag"], accession, period_end)
+        if val is not None:
+            return val, entry["tag"], entry["basis"]
+    override = data.CASH_OVERRIDES.get(cik.lstrip("0"))
+    if override and override["type"] == "label_match_tag":
+        val = _instant_fact(concepts, override["tag"], accession, period_end)
+        if val is not None:
+            return val, override["tag"], override["basis"]
+    return None, "", ""
+
+
+def _resolve_debt_companyfacts(concepts, accession, period_end):
+    total_tags = data.MAPPINGS["debt_rules"]["total_tags"]
+    totals = {}
+    for tag in total_tags:
+        val = _instant_fact(concepts, tag, accession, period_end)
+        if val is not None:
+            totals.setdefault(val, set()).add(tag)
+    if len(totals) == 1:
+        val, tags = next(iter(totals.items()))
+        return val, sorted(tags)[0], "consolidated_current_debt", ""
+    if totals:
+        return None, "", "", "conflicting consolidated current debt totals"
+    # Additive fallback against LiabilitiesCurrent using standard non-debt lines
+    liab_cur = _instant_fact(concepts, "LiabilitiesCurrent", accession, period_end)
+    if liab_cur is not None and liab_cur >= 0:
+        debt_parts = {}
+        for tag in data.MAPPINGS["debt_rules"]["additive_tags"]:
+            v = _instant_fact(concepts, tag, accession, period_end)
+            if v is not None and v >= 0:
+                debt_parts[tag] = v
+        if debt_parts:
+            non_debt = Decimal(0)
+            for tag in data.MAPPINGS["debt_rules"]["non_debt_current_liability_tags"]:
+                v = _instant_fact(concepts, tag, accession, period_end)
+                if v is not None and v >= 0:
+                    non_debt += v
+            debt_sum = sum(debt_parts.values())
+            if debt_sum + non_debt == liab_cur:
+                return debt_sum, "+".join(sorted(debt_parts)), "additive_current_debt", ""
+    return (
+        None,
+        "",
+        "",
+        "current debt mapping requires review (companyfacts lacks presentation linkbase); inspect filing or run sector extraction",
+    )
+
+
+def build_company_rows(submissions, companyfacts, start_year, end_year):
+    """Build validated quarterly rows and audit queue entries from SEC JSON payloads."""
+    cik = str(int(submissions["cik"])).zfill(10)
+    company = submissions.get("name") or companyfacts.get("entityName") or f"CIK {cik}"
+    sic = str(submissions.get("sic") or "").zfill(4) or "0000"
+    industry = submissions.get("sicDescription") or "UNCLASSIFIED"
+    concepts = companyfacts.get("facts", {}).get("us-gaap", {})
+
+    filings = _extract_recent_filings(submissions)
+    # Deduplicate by (fiscal_year, fiscal_quarter), preferring earliest original filing
+    by_quarter = {}
+    for f in sorted(filings, key=lambda x: (x["filing_date"], x["accession"])):
+        period_end = f["period_end"]
+        q = _period_quarter_from_facts(concepts, f["accession"], period_end, f["form"])
+        if q is None:
+            continue
+        fy = date.fromisoformat(period_end).year
+        # Align Q4 fiscal year using companyfacts fy if available on 10-K OCF/Revenues
+        for tag in (*data.OCF_TAGS, *data.REVENUE_TAGS):
+            for item in concepts.get(tag, {}).get("units", {}).get("USD", []):
+                if item.get("accn") == f["accession"] and item.get("end") == period_end and item.get("fy"):
+                    fy = int(item["fy"])
+                    break
+            else:
+                continue
+            break
+        if not start_year <= fy <= end_year:
+            continue
+        key = (fy, q)
+        if key not in by_quarter:
+            by_quarter[key] = dict(f, fiscal_year=fy, fiscal_quarter=q)
+
+    rows = []
+    audit_items = []
+    million = lambda value: None if value is None else value / Decimal(1_000_000)
+
+    years = sorted({fy for fy, _ in by_quarter})
+    for fy in years:
+        prior_ocf, prior_capex = Decimal(0), Decimal(0)
+        prior_ocf_tag, prior_ocf_basis = None, None
+        prior_capex_tag, prior_capex_basis = None, None
+        for q in range(1, 5):
+            item = by_quarter.get((fy, q))
+            if item is None:
+                prior_ocf, prior_capex = None, None
+                prior_ocf_tag, prior_ocf_basis = None, None
+                prior_capex_tag, prior_capex_basis = None, None
+                continue
+            accn = item["accession"]
+            period_end = item["period_end"]
+            filing_url = (
+                f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn.replace('-', '')}/{accn}-index.html"
+            )
+            review = []
+            cash, cash_tag, cash_basis = _resolve_cash_companyfacts(concepts, cik, accn, period_end)
+
+            ocf, ocf_tag, ocf_basis = None, "", ""
+            for entry in data.OCF_ENTRIES:
+                val = _ytd_fact(concepts, entry["tag"], accn, period_end, q)
+                if val is not None:
+                    ocf, ocf_tag, ocf_basis = val, entry["tag"], entry["basis"]
+                    break
+
+            capex, capex_tag, capex_basis = None, "", ""
+            for entry in data.CAPEX_ENTRIES:
+                val = _ytd_fact(concepts, entry["tag"], accn, period_end, q)
+                if val is not None:
+                    capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
+                    break
+
+            debt, debt_tags, debt_basis, debt_issue = _resolve_debt_companyfacts(
+                concepts, accn, period_end
+            )
+            if debt_issue:
+                review.append(debt_issue)
+            for name, val in [
+                ("cash", cash),
+                ("operating cash flow YTD", ocf),
+                ("capital spending YTD", capex),
+            ]:
+                if val is None:
+                    review.append(name + " mapping requires review")
+
+            ocf_q = None if ocf is None or prior_ocf is None else ocf - prior_ocf
+            if q > 1 and ocf_q is not None and (ocf_tag != prior_ocf_tag or ocf_basis != prior_ocf_basis):
+                ocf_q = None
+                review.append("operating cash flow concept or basis changed between YTD filings")
+            capex_q = None if capex is None or prior_capex is None else capex - prior_capex
+            if q > 1 and capex_q is not None and (capex_tag != prior_capex_tag or capex_basis != prior_capex_basis):
+                capex_q = None
+                review.append("capital spending concept changed between YTD filings")
+            prior_ocf_tag, prior_ocf_basis = ocf_tag, ocf_basis
+            prior_capex_tag, prior_capex_basis = capex_tag, capex_basis
+            if capex_q is not None and capex_q < 0:
+                review.append("negative quarterly capital spending requires review")
+            if (ocf is not None and prior_ocf is None) or (capex is not None and prior_capex is None):
+                review.append("prior YTD input unavailable")
+            prior_ocf, prior_capex = ocf, capex
+
+            verified = [
+                f
+                for f, v in [
+                    ("cash_usd_m", cash),
+                    ("current_debt_usd_m", debt),
+                    ("ocf_ytd_usd_m", ocf),
+                    ("capex_ytd_usd_m", capex),
+                ]
+                if v is not None
+            ]
+            row = {
+                "cik": cik,
+                "company": company,
+                "sic": sic,
+                "industry": industry,
+                "fiscal_year": fy,
+                "fiscal_quarter": q,
+                "period_end": period_end,
+                "accession": accn,
+                "filing_date": item["filing_date"],
+                "filing_url": filing_url,
+                "cash_usd_m": million(cash),
+                "current_debt_usd_m": million(debt),
+                "cash_to_current_debt": cash / debt if cash is not None and debt else None,
+                "industrial_cash_usd_m": None,
+                "industrial_current_debt_usd_m": None,
+                "captive_finance_current_debt_usd_m": None,
+                "ocf_ytd_usd_m": million(ocf),
+                "capex_ytd_usd_m": million(capex),
+                "ocf_quarter_usd_m": million(ocf_q),
+                "capex_quarter_usd_m": million(capex_q),
+                "free_cash_flow_usd_m": million(
+                    None if ocf_q is None or capex_q is None else ocf_q - capex_q
+                ),
+                "cash_source_tag": cash_tag,
+                "debt_source_tags": debt_tags,
+                "ocf_source_tag": ocf_tag,
+                "capex_source_tag": capex_tag,
+                "cash_basis": cash_basis,
+                "debt_basis": debt_basis,
+                "ocf_basis": ocf_basis,
+                "capex_basis": capex_basis,
+                "api_verified_fields": ",".join(verified),
+                "data_status": "review" if review else "complete",
+                "review": "; ".join(review),
+            }
+            rows.append(row)
+            for field, val in [
+                ("cash_usd_m", cash),
+                ("current_debt_usd_m", debt),
+                ("ocf_ytd_usd_m", ocf),
+                ("capex_ytd_usd_m", capex),
+            ]:
+                if val is None:
+                    audit_items.append(
+                        {
+                            "sic": sic,
+                            "cik": cik,
+                            "company": company,
+                            "accession": accn,
+                            "period_end": period_end,
+                            "field": field,
+                            "filing_url": filing_url,
+                            "review": row["review"],
+                            "next_step": "inspect_filing_definition_or_note",
+                            "candidates": [],
+                        }
+                    )
+    return rows, audit_items
+
+
+def load_company(url, cik, rows, audit_items, run_id):
+    import psycopg
+
+    sig = f"company-ingest:{cik}"
+    with psycopg.connect(url, sslmode="require", connect_timeout=30) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout='120s'")
+            cur.execute("SET LOCAL lock_timeout='30s'")
+            cur.execute("SELECT pg_advisory_xact_lock(731904263)")
+            loader.apply_migrations(cur)
+            loader.upsert_company_quarterly_facts(cur, rows, run_id, source_mode="company_ingest")
+            cur.execute("DELETE FROM public.sector_audit_queue WHERE dataset_signature=%s", (sig,))
+            if audit_items:
+                cur.executemany(
+                    """
+                    INSERT INTO public.sector_audit_queue (
+                      dataset_signature, sic, cik, company, accession, period_end,
+                      field, filing_url, review, next_step, candidates
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (dataset_signature, accession, field) DO UPDATE SET
+                      sic=EXCLUDED.sic, company=EXCLUDED.company, period_end=EXCLUDED.period_end,
+                      filing_url=EXCLUDED.filing_url, review=EXCLUDED.review,
+                      next_step=EXCLUDED.next_step, candidates=EXCLUDED.candidates, loaded_at=now()
+                    """,
+                    [
+                        (
+                            sig,
+                            item["sic"],
+                            item["cik"],
+                            item["company"],
+                            item["accession"],
+                            item["period_end"],
+                            item["field"],
+                            item["filing_url"],
+                            item["review"],
+                            item["next_step"],
+                            json.dumps(item["candidates"]),
+                        )
+                        for item in audit_items
+                    ],
+                )
+            loader.create_reporting_views(cur)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cik", required=True)
+    parser.add_argument("--start-year", type=int, default=2021)
+    parser.add_argument("--end-year", type=int, default=date.today().year)
+    parser.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID", "0")))
+    args = parser.parse_args()
+    if not re.fullmatch(r"\d{1,10}", args.cik.strip()):
+        raise ValueError("Enter a numeric SEC CIK (1-10 digits).")
+    cik = args.cik.strip().zfill(10)
+    agent = os.environ.get("SEC_USER_AGENT", "").strip()
+    if "@" not in agent or "\n" in agent or "\r" in agent:
+        raise ValueError("Set SEC_USER_AGENT to a project name and contact email.")
+    url = os.environ.get("NEON_DATABASE_URL", "").strip()
+    if not url:
+        raise ValueError("Set the NEON_DATABASE_URL Actions secret.")
+
+    submissions = json.loads(
+        data.fetch(f"https://data.sec.gov/submissions/CIK{cik}.json", agent).decode("utf8")
+    )
+    companyfacts = json.loads(
+        data.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", agent).decode("utf8")
+    )
+    rows, audit_items = build_company_rows(submissions, companyfacts, args.start_year, args.end_year)
+    if not rows:
+        raise ValueError(f"No quarterly 10-Q/10-K US-GAAP observations found for CIK {cik}.")
+    load_company(url, cik, rows, audit_items, args.run_id)
+    data.note(
+        f"Ingested {len(rows)} quarterly observations for CIK {cik} into public.company_quarterly_facts."
+    )
+
+
+if __name__ == "__main__":
+    main()

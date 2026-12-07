@@ -1,0 +1,345 @@
+name: Load automaker data to Neon
+on:
+  workflow_dispatch:
+    inputs:
+      start_year:
+        description: First fiscal year to load
+        required: true
+        type: string
+        default: '2021'
+      end_year:
+        description: Last fiscal year to load
+        required: true
+        type: string
+        default: '2025'
+      source_run_id:
+        description: Optional GitHub run ID (blank selects latest successful quarterly run on main)
+        type: string
+        default: ''
+      preview_only:
+        description: Validate and show the source without writing to Neon
+        type: boolean
+        default: false
+permissions:
+  actions: write
+concurrency:
+  group: automaker-neon-load
+  cancel-in-progress: false
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install PostgreSQL driver
+        run: python -m pip install 'psycopg[binary]==3.2.13'
+      - name: Select, validate and load quarterly data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_API: ${{ github.api_url }}
+          START_YEAR: ${{ inputs.start_year }}
+          END_YEAR: ${{ inputs.end_year }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        shell: python {0}
+        run: |
+          import csv
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import time
+          import zipfile
+          import uuid
+          from datetime import date
+          from decimal import Decimal
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+          import psycopg
+          from psycopg import sql
+
+          WORKFLOW_NAME = 'Automaker quarterly financials'
+          ARTIFACT_NAME = 'automaker-quarterly'
+          BRANCH = 'main'
+          TABLE = 'automaker_financials'
+          KEYS = ['company', 'period_end']
+          NUMBERS = [
+              'cash_usd_m', 'current_debt_usd_m', 'cash_to_current_debt',
+              'ocf_ytd_usd_m', 'capex_ytd_usd_m', 'ocf_quarter_usd_m',
+              'capex_quarter_usd_m', 'free_cash_flow_usd_m',
+          ]
+          TEXT = ['cik', 'accession', 'debt_source', 'filing_url', 'capex_source']
+          COLUMNS = KEYS + ['fiscal_year', 'fiscal_quarter'] + TEXT + NUMBERS
+          repo = os.environ['GH_REPO']
+          api = os.environ['GH_API'].rstrip('/') + '/repos/' + repo
+
+          def note(message):
+              print(message)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as handle:
+                  handle.write(message + '\n\n')
+
+          class ArtifactRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if urlsplit(req.full_url).netloc != urlsplit(newurl).netloc:
+                      redirected.remove_header('Authorization')
+                  return redirected
+
+          opener = build_opener(ArtifactRedirect())
+
+          def github(path, data=None):
+              request = Request(api + path, data=None if data is None else json.dumps(data).encode(), headers={
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'Accept': 'application/vnd.github+json',
+                  'Content-Type': 'application/json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+              })
+              for attempt in range(3):
+                  try:
+                      with opener.open(request, timeout=60) as response:
+                          return response.read()
+                  except HTTPError as error:
+                      if data is not None or error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                          raise
+                      time.sleep(3 * (attempt + 1))
+
+          def pages(path, field):
+              page = 1
+              while True:
+                  separator = '&' if '?' in path else '?'
+                  values = json.loads(github(path + separator + urlencode({'per_page': 100, 'page': page})))[field]
+                  yield from values
+                  if len(values) < 100:
+                      return
+                  page += 1
+
+          first, last = int(os.environ['START_YEAR']), int(os.environ['END_YEAR'])
+          if not 2009 <= first <= last <= date.today().year:
+              raise ValueError('Choose an inclusive year range from 2009 through the current year.')
+          preview = os.environ['PREVIEW_ONLY'].lower() == 'true'
+          outside_baseline = first < 2021 or last > 2025
+          force = outside_baseline
+          requested = os.environ['SOURCE_RUN_ID'].strip()
+          if requested and force:
+              raise ValueError('Leave source_run_id blank for a range outside 2021-2025 so a fresh financials run can be triggered.')
+          expected_keys = {(company, year, quarter)
+                           for company in ('Ford', 'General Motors', 'Tesla')
+                           for year in range(first, last+1) for quarter in range(1, 5)}
+          url = os.environ['NEON_DATABASE_URL'].strip()
+          if not url and not preview:
+              raise ValueError('Add the NEON_DATABASE_URL repository Actions secret.')
+          if url and not force and not requested:
+              with psycopg.connect(url, sslmode='require', connect_timeout=30) as conn:
+                  with conn.cursor() as cur:
+                      cur.execute("SET TRANSACTION READ ONLY")
+                      cur.execute("SET LOCAL statement_timeout = '30s'")
+                      cur.execute("SELECT to_regclass('public.automaker_financials')")
+                      if cur.fetchone()[0] is not None:
+                          cur.execute("SELECT company, fiscal_year, fiscal_quarter FROM public.automaker_financials WHERE fiscal_year BETWEEN %s AND %s", (first, last))
+                          loaded_keys = set(cur.fetchall())
+                          if expected_keys <= loaded_keys:
+                              note(f'Neon already contains all {len(expected_keys)} requested company-quarters for {first}–{last}. No extraction or database write needed.')
+                              raise SystemExit(0)
+
+          def source_ok(run):
+              return (run['workflow_id'] == workflow_id and run['head_branch'] == BRANCH
+                      and run['status'] == 'completed' and run['conclusion'] == 'success'
+                      and run['head_repository']['full_name'] == repo)
+
+          def get_csv(run, allow_missing=False):
+              artifacts = [a for a in pages(f"/actions/runs/{run['id']}/artifacts", 'artifacts')
+                           if a['name'] == ARTIFACT_NAME and not a['expired']]
+              if not artifacts and allow_missing:
+                  return None
+              if len(artifacts) != 1:
+                  raise ValueError('Expected one unexpired automaker-quarterly artifact for the selected run.')
+              artifact = artifacts[0]
+              archive = github(f"/actions/artifacts/{artifact['id']}/zip")
+              with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+                  if bundle.namelist() != ['automaker-quarterly.csv']:
+                      raise ValueError('Unexpected artifact contents.')
+                  if bundle.getinfo('automaker-quarterly.csv').file_size > 10_000_000:
+                      raise ValueError('CSV exceeds the expected size limit.')
+                  contents = bundle.read('automaker-quarterly.csv')
+              return artifact, contents
+
+          def covers_range(contents):
+              records = csv.DictReader(io.StringIO(contents.decode('utf-8-sig')))
+              actual = {(r['company'], int(r['fiscal_year']), int(r['fiscal_quarter'])) for r in records}
+              return expected_keys <= actual
+
+          workflows = [w for w in pages('/actions/workflows', 'workflows') if w['name'] == WORKFLOW_NAME]
+          if len(workflows) != 1:
+              raise ValueError('Expected exactly one source workflow named ' + WORKFLOW_NAME)
+          workflow_id = workflows[0]['id']
+          selected = None
+          if requested:
+              if not re.fullmatch(r'[0-9]+', requested):
+                  raise ValueError('Source run ID must be the numeric ID from its Actions URL.')
+              run = json.loads(github('/actions/runs/' + requested))
+              if not source_ok(run):
+                  raise ValueError('Selected run must be a successful quarterly workflow run on main in this repository.')
+              selected = get_csv(run)
+              if not covers_range(selected[1]):
+                  raise ValueError('Selected source run does not cover the requested years.')
+          elif not force:
+              # Bound the cache lookup to the latest 20 successful runs.
+              candidates = json.loads(github(f'/actions/workflows/{workflow_id}/runs?' + urlencode({
+                  'status': 'success', 'branch': BRANCH, 'per_page': 20,
+              })))['workflow_runs']
+              for run in candidates:
+                  if source_ok(run):
+                      cached = get_csv(run, allow_missing=True)
+                      if cached and covers_range(cached[1]):
+                          selected = cached
+                          note('Reusing a successful quarterly CSV covering the requested years.')
+                          break
+          if selected is None:
+              if not outside_baseline:
+                  raise ValueError('Requested years are within 2021-2025, so extraction is disabled. Load from an existing successful source run with an unexpired artifact, or restore the data in Neon.')
+              if preview:
+                  note(f'Preview completed. A fresh quarterly run for {first}–{last} is required. Run with preview_only unchecked to extract and load it.')
+                  raise SystemExit(0)
+              request_id = 'Neon request ' + uuid.uuid4().hex
+              # Do not retry dispatch automatically: a response failure can follow successful creation.
+              github(f'/actions/workflows/{workflow_id}/dispatches', {
+                  'ref': BRANCH,
+                  'inputs': {'start_year': str(first), 'end_year': str(last),
+                             'workbook_debt': 'false', 'request_id': request_id},
+              })
+              note(f'Triggered quarterly extraction for {first}–{last}. Waiting for `{request_id}`.')
+              deadline = time.monotonic() + 70*60
+              source_id = None
+              while time.monotonic() < deadline:
+                  if source_id is None:
+                      candidates = json.loads(github(f'/actions/workflows/{workflow_id}/runs?' + urlencode({
+                          'event': 'workflow_dispatch', 'branch': BRANCH, 'per_page': 100,
+                      })))['workflow_runs']
+                      matches = [r for r in candidates if r['display_title'] == request_id]
+                      if len(matches) > 1:
+                          raise ValueError('Multiple runs have the same request identifier.')
+                      if matches:
+                          source_id = matches[0]['id']
+                          note(f"Following [quarterly extraction]({matches[0]['html_url']}).")
+                  if source_id is not None:
+                      run = json.loads(github(f'/actions/runs/{source_id}'))
+                      if run['status'] == 'completed':
+                          if not source_ok(run):
+                              raise ValueError('Quarterly extraction did not succeed. See ' + run['html_url'])
+                          selected = get_csv(run)
+                          break
+                  time.sleep(15)
+              if selected is None:
+                  raise TimeoutError('Quarterly extraction exceeded the 70-minute wait limit. Check the source workflow run.')
+          artifact, contents = selected
+          digest = hashlib.sha256(contents).hexdigest()
+          note(f"Selected source [run #{run['run_number']}]({run['html_url']}) with ID {run['id']}, attempt {run['run_attempt']}, commit `{run['head_sha']}`.")
+          reader = csv.DictReader(io.StringIO(contents.decode('utf-8-sig')))
+          required = set(COLUMNS + ['review'])
+          if not required.issubset(reader.fieldnames or []):
+              raise ValueError('CSV is missing columns: ' + repr(sorted(required - set(reader.fieldnames or []))))
+          rows = [r for r in reader if first <= int(r['fiscal_year']) <= last]
+          if not rows:
+              raise ValueError('CSV is empty.')
+          seen = set()
+          for row in rows:
+              if row['review'].strip():
+                  raise ValueError(f"Flagged row: {row['company']} {row['period_end']} {row['review']}")
+              row['period_end'] = date.fromisoformat(row['period_end'])
+              for name in ('fiscal_year', 'fiscal_quarter'):
+                  row[name] = int(row[name])
+              year, quarter = row['fiscal_year'], row['fiscal_quarter']
+              ends = [date(year, 3, 31), date(year, 6, 30), date(year, 9, 30), date(year, 12, 31)]
+              if quarter not in (1, 2, 3, 4) or row['period_end'] != ends[quarter-1]:
+                  raise ValueError('Invalid fiscal quarter or period end.')
+              key = row['company'], row['period_end']
+              if key in seen:
+                  raise ValueError('Duplicate company-quarter: ' + repr(key))
+              seen.add(key)
+              if not re.fullmatch(r'[0-9]{10}', row['cik']) or not re.fullmatch(r'[0-9]{10}-[0-9]{2}-[0-9]{6}', row['accession']):
+                  raise ValueError('Invalid CIK or accession.')
+              expected_url = f"https://www.sec.gov/Archives/edgar/data/{int(row['cik'])}/{row['accession'].replace('-', '')}/"
+              if not row['filing_url'].startswith(expected_url):
+                  raise ValueError('Filing link does not match the CIK and accession.')
+              for name in NUMBERS:
+                  # Coverage is undefined when current debt is zero.
+                  if name == 'cash_to_current_debt' and not row[name]:
+                      row[name] = None
+                  else:
+                      row[name] = Decimal(row[name])
+                      if not row[name].is_finite():
+                          raise ValueError('Nonfinite financial value.')
+              if row['cash_usd_m'] < 0 or row['current_debt_usd_m'] < 0 or row['capex_quarter_usd_m'] < 0:
+                  raise ValueError('Negative cash, current debt, or capital spending.')
+              if abs(row['ocf_quarter_usd_m'] - row['capex_quarter_usd_m'] - row['free_cash_flow_usd_m']) > Decimal('0.000001'):
+                  raise ValueError('Free cash flow calculation mismatch.')
+              debt, coverage = row['current_debt_usd_m'], row['cash_to_current_debt']
+              if (debt == 0 and coverage is not None) or (debt != 0 and (coverage is None or abs(row['cash_usd_m']/debt-coverage) > Decimal('0.000001'))):
+                  raise ValueError('Cash coverage calculation mismatch.')
+          years = sorted({r['fiscal_year'] for r in rows})
+          if {(r['company'], r['fiscal_year'], r['fiscal_quarter']) for r in rows} != expected_keys:
+              raise ValueError('Missing or unexpected company-quarters in the CSV.')
+          by_key = {(r['company'], r['fiscal_year'], r['fiscal_quarter']): r for r in rows}
+          for row in rows:
+              previous = by_key.get((row['company'], row['fiscal_year'], row['fiscal_quarter']-1))
+              for ytd, amount in [('ocf_ytd_usd_m', 'ocf_quarter_usd_m'), ('capex_ytd_usd_m', 'capex_quarter_usd_m')]:
+                  prior = previous[ytd] if previous else Decimal(0)
+                  if abs(row[ytd]-prior-row[amount]) > Decimal('0.000001'):
+                      raise ValueError('Quarterly/YTD reconciliation failed.')
+          note(f"Validated {len(rows)} rows across {years[0]}â€“{years[-1]}. CSV SHA-256 `{digest}`. Artifact ID `{artifact['id']}`.")
+          if preview:
+              note(f'Preview completed. Run again with preview_only unchecked and source_run_id {run["id"]} to load this source.')
+              raise SystemExit(0)
+
+          url = os.environ['NEON_DATABASE_URL'].strip()
+          if not url:
+              raise ValueError('Add the NEON_DATABASE_URL repository Actions secret.')
+          provenance = ['source_run_id', 'source_run_attempt', 'source_commit', 'source_artifact_id', 'source_csv_sha256']
+          columns = COLUMNS + provenance
+          values = [tuple(row[name] for name in COLUMNS) + (
+              run['id'], run['run_attempt'], run['head_sha'], artifact['id'], digest,
+          ) for row in rows]
+          identifiers = sql.SQL(', ').join(map(sql.Identifier, columns))
+          placeholders = sql.SQL(', ').join(sql.Placeholder() for _ in columns)
+          updates = sql.SQL(', ').join(
+              sql.SQL('{} = EXCLUDED.{}').format(sql.Identifier(name), sql.Identifier(name))
+              for name in columns if name not in KEYS
+          )
+          # All rows, schema creation and reconciliation share one transaction.
+          with psycopg.connect(url, sslmode='require', connect_timeout=30) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("SET LOCAL statement_timeout = '120s'")
+                  cur.execute("SET LOCAL lock_timeout = '30s'")
+                  cur.execute("SELECT pg_advisory_xact_lock(731904262)")
+                  definitions = [
+                      'company text NOT NULL', 'period_end date NOT NULL',
+                      'fiscal_year integer NOT NULL', 'fiscal_quarter integer NOT NULL CHECK (fiscal_quarter BETWEEN 1 AND 4)',
+                  ] + [name + ' text NOT NULL' for name in TEXT] + [
+                      name + ' numeric' + ('' if name == 'cash_to_current_debt' else ' NOT NULL') for name in NUMBERS
+                  ] + [
+                      'source_run_id bigint NOT NULL', 'source_run_attempt integer NOT NULL',
+                      'source_commit text NOT NULL', 'source_artifact_id bigint NOT NULL',
+                      'source_csv_sha256 text NOT NULL', 'loaded_at timestamptz NOT NULL DEFAULT now()',
+                      'PRIMARY KEY (company, period_end)',
+                      'UNIQUE (company, fiscal_year, fiscal_quarter)',
+                  ]
+                  cur.execute(sql.SQL('CREATE TABLE IF NOT EXISTS public.{} ({})').format(
+                      sql.Identifier(TABLE), sql.SQL(', ').join(map(sql.SQL, definitions))))
+                  statement = sql.SQL('INSERT INTO public.{} ({}) VALUES ({}) ON CONFLICT (company, period_end) DO UPDATE SET {}, loaded_at = now()').format(
+                      sql.Identifier(TABLE), identifiers, placeholders, updates)
+                  cur.executemany(statement, values)
+                  for expected_row in values:
+                      cur.execute(sql.SQL('SELECT {} FROM public.{} WHERE company = %s AND period_end = %s').format(
+                          identifiers, sql.Identifier(TABLE)), expected_row[:2])
+                      if cur.fetchone() != expected_row:
+                          raise ValueError('Database readback differs from CSV. Rolling back the load.')
+          note(f"Committed and reconciled {len(rows)} company-quarters in `public.{TABLE}`. Rerunning updates matching keys. Source run ID `{run['id']}`.")

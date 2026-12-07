@@ -12,6 +12,7 @@ import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import ingest_company
 import sector_financials as data
 
 
@@ -199,6 +200,79 @@ class SectorTests(unittest.TestCase):
         del parts[pair[1]]
         self.assertIsNone(data.current_debt(record)[0])
 
+    def test_custom_cash_requires_reviewed_issuer_tag_and_label(self):
+        record = filing(93410, 2024, 4, 100)
+        line = next(p for p in record["lines"] if p["tag"] == data.CASH_TAGS[0])
+        record["facts"].pop(f"{line['tag']}|{line['version']}|0")
+        line.update(tag="CashAndCashEquivalentsExcludingTimeDeposits", version=record["adsh"])
+        record["facts"][f"{line['tag']}|{line['version']}|0"] = ["7725000000"]
+        self.assertEqual(data.cash_balance(record)[0], 7725000000)
+        line["plabel"] = "Cash, cash equivalents and restricted cash"
+        self.assertIsNone(data.cash_balance(record)[0])
+
+    def test_cash_partition_requires_end_of_period_consolidated_crosscheck(self):
+        record = filing(75362, 2024, 4, 100)
+        version = "us-gaap/2021"
+        record["facts"].pop(f"{data.CASH_TAGS[0]}|{version}|0")
+        record["scoped_facts"] = {
+            f"{data.CASH_TAGS[0]}|{version}|0|BusinessSegments=FinancialServices;": ["181800000"],
+            f"{data.CASH_TAGS[0]}|{version}|0|BusinessSegments=TruckPartsAndOther;": ["6122100000"],
+        }
+        tag = "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations"
+        record["lines"].append(dict(stmt="CF", tag=tag, version=version,
+                                    plabel="Cash and cash equivalents at end of period",
+                                    report="2", line="99"))
+        record["facts"][f"{tag}|{version}|0"] = ["6303900000"]
+        self.assertEqual(data.cash_balance(record)[0], 6303900000)
+        record["facts"][f"{tag}|{version}|0"] = ["6303900001"]
+        self.assertIsNone(data.cash_balance(record)[0])
+        # Candidate evidence remains available for the unresolved quarter.
+        row = {"accession": record["adsh"], "cik": "0000075362", "company": record["name"],
+               "period_end": "2024-12-31", "fiscal_quarter": 4,
+               "filing_url": data.filing_url(record), "review": "cash mapping requires review",
+               "cash_usd_m": None, "current_debt_usd_m": 5,
+               "ocf_ytd_usd_m": 40, "capex_ytd_usd_m": 8}
+        cases = data.recovery_queue([row], [record])
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["next_step"], "verify_component_scope")
+        self.assertEqual(sum(bool(c["values"]) for c in cases[0]["candidates"]), 2)
+
+    def test_component_debt_requires_full_balance_sheet_reconciliation(self):
+        record = filing(93410, 2024, 4, 100)
+        version = "us-gaap/2021"
+        record["lines"] = [p for p in record["lines"] if p["tag"] != "DebtCurrent"]
+        for tag, value in [
+            ("ShortTermBorrowings", 5), ("LiabilitiesCurrent", 15),
+            *[(tag, amount) for tag, amount in zip(data.DEBT_BALANCE_CHECKS["93410"], (1, 2, 3, 4))],
+        ]:
+            record["lines"].append(dict(stmt="BS", version=version, tag=tag, report="1",
+                                        line="1", plabel=tag))
+            record["facts"][f"{tag}|{version}|0"] = [str(value)]
+        self.assertEqual(data.current_debt(record)[0], 5)
+        record["facts"][f"LiabilitiesCurrent|{version}|0"] = ["16"]
+        self.assertIsNone(data.current_debt(record)[0])
+
+    def test_current_debt_components_allow_custom_other_liability_concepts(self):
+        record = filing(1318605, 2024, 4, 100)
+        record["lines"] = [line for line in record["lines"] if line["tag"] != "DebtCurrent"]
+        values = {
+            "LiabilitiesCurrent": 31714,
+            "LongTermDebtAndFinanceLeasesCurrent": 1640,
+            "AccountsPayableCurrent": 13371,
+            "AccruedAndOtherCurrentLiabilities": 13279,
+            "ContractWithCustomerLiabilityCurrent": 3424,
+        }
+        for tag, value in values.items():
+            version = record["adsh"] if tag in (
+                "LongTermDebtAndFinanceLeasesCurrent", "AccruedAndOtherCurrentLiabilities"
+            ) else "us-gaap/2021"
+            record["lines"].append(dict(stmt="BS", tag=tag, version=version,
+                                        report="1", line="1", plabel=tag))
+            record["facts"][f"{tag}|{version}|0"] = [str(value)]
+        self.assertEqual(data.current_debt(record)[:2], (1640, "LongTermDebtAndFinanceLeasesCurrent"))
+        record["facts"].pop("AccountsPayableCurrent|us-gaap/2021|0")
+        self.assertIsNone(data.current_debt(record)[0])
+
     def test_yearly_selection_rotates(self):
         _, _, selected, _, _ = fixture()
         by_year = {
@@ -300,12 +374,190 @@ class SectorTests(unittest.TestCase):
                     archive.writestr(name, encoded(rows))
             parsed = data.read_quarter(path, data.config(2021, 2021, "2834", 5))
             self.assertEqual(data.annual_revenue(parsed[0])[0], 100_000_000)
+            self.assertIn(
+                "Revenues|us-gaap/2021|4|BusinessSegmentsAxis=ExampleMember",
+                parsed[0]["scoped_facts"],
+            )
 
     def test_revenue_ties_use_cik(self):
         settings = data.config(2021, 2021, "2834", 1)
         records = [filing(9, 2021, 4, 100), filing(2, 2021, 4, 100)]
         selected, _ = data.select_rankings(records, settings, {"2834": "test"})
         self.assertEqual(selected[0]["cik"], "0000000002")
+
+    def test_generic_additive_debt_and_zero_debt_reconciliation(self):
+        record = filing(99901, 2024, 1, 100)
+        version = "us-gaap/2024"
+        record["lines"] = [p for p in record["lines"] if p["tag"] != "DebtCurrent"]
+        record["facts"].pop("DebtCurrent|us-gaap/2021|0")
+        bs_rows = [
+            ("AssetsCurrent", 1, 50_000_000),
+            ("Assets", 2, 100_000_000),
+            ("AccountsPayableCurrent", 3, 10_000_000),
+            ("ShortTermBorrowings", 4, 3_000_000),
+            ("CommercialPaper", 5, 2_000_000),
+            ("LiabilitiesCurrent", 6, 15_000_000),
+        ]
+        for tag, line_no, amount in bs_rows:
+            record["lines"].append(
+                dict(stmt="BS", tag=tag, version=version, plabel=tag, report="1", line=str(line_no))
+            )
+            record["facts"][f"{tag}|{version}|0"] = [str(amount)]
+        val, tags, basis, _, _, issue = data.resolve_current_debt(record)
+        self.assertEqual(val, 5_000_000)
+        self.assertEqual(tags, "CommercialPaper+ShortTermBorrowings")
+        self.assertEqual(basis, "additive_current_debt")
+        self.assertEqual(issue, "")
+
+        # Zero-debt balance sheet: no debt lines, strict non-debt lines reconcile to LiabilitiesCurrent.
+        zero_rec = filing(99902, 2024, 1, 100)
+        zero_rec["lines"] = [p for p in zero_rec["lines"] if p["tag"] != "DebtCurrent"]
+        zero_rec["facts"].pop("DebtCurrent|us-gaap/2021|0")
+        for tag, line_no, amount in [
+            ("Assets", 2, 100_000_000),
+            ("AccountsPayableCurrent", 3, 10_000_000),
+            ("AccruedLiabilitiesCurrent", 4, 5_000_000),
+            ("LiabilitiesCurrent", 5, 15_000_000),
+        ]:
+            zero_rec["lines"].append(
+                dict(stmt="BS", tag=tag, version=version, plabel=tag, report="1", line=str(line_no))
+            )
+            zero_rec["facts"][f"{tag}|{version}|0"] = [str(amount)]
+        val, tags, basis, _, _, issue = data.resolve_current_debt(zero_rec)
+        self.assertEqual(val, 0)
+        self.assertEqual(tags, "none")
+        self.assertEqual(basis, "zero_debt_reconciled")
+        self.assertEqual(issue, "")
+
+        # Adding an ambiguous "Accrued and other" line must block zero-debt inference.
+        zero_rec["lines"].insert(
+            -1,
+            dict(
+                stmt="BS",
+                tag="AccruedAndOtherCurrentLiabilities",
+                version=version,
+                plabel="Accrued and other current liabilities",
+                report="1",
+                line="4",
+            ),
+        )
+        zero_rec["facts"][f"AccruedAndOtherCurrentLiabilities|{version}|0"] = ["1000000"]
+        zero_rec["facts"][f"LiabilitiesCurrent|{version}|0"] = ["16000000"]
+        self.assertIsNone(data.resolve_current_debt(zero_rec)[0])
+
+    def test_captive_finance_split_and_metric_basis_persisted(self):
+        settings = data.config(2024, 2024, "3711", 2)
+        ford_records = [filing(37996, 2024, q, 150) for q in range(1, 5)]
+        for rec in ford_records:
+            rec["sic"] = "3711"
+            version = "us-gaap/2021"
+            rec["facts"].pop(f"DebtCurrent|{version}|0")
+            pair = data.DEBT_PARTITIONS["37996"][0][0]
+            rec["debt_components"] = {version: {pair[0]: ["2000000"], pair[1]: ["8000000"]}}
+            for tag, value in (
+                ("LiabilitiesCurrent", 20_000_000),
+                ("AccountsPayableAndAccruedLiabilitiesCurrent", 6_000_000),
+                ("OtherLiabilitiesCurrent", 4_000_000),
+            ):
+                rec["lines"].append(dict(stmt="BS", version=version, tag=tag, plabel=tag))
+                rec["facts"][f"{tag}|{version}|0"] = [str(value)]
+        selected, _ = data.select_rankings(ford_records, settings, {"3711": "MOTOR VEHICLES"})
+        rows, errors = data.quarterly_rows(ford_records, selected)
+        self.assertFalse(errors)
+        self.assertTrue(all(r["industrial_current_debt_usd_m"] == 2 for r in rows))
+        self.assertTrue(all(r["captive_finance_current_debt_usd_m"] == 8 for r in rows))
+        self.assertTrue(all(r["debt_basis"] == "segment_partition_debt" for r in rows))
+        self.assertTrue(all(r["cash_basis"] == "cash_and_equivalents" for r in rows))
+
+    def test_companyfacts_verifies_additive_compound_debt(self):
+        _, _, _, _, rows = fixture()
+        rows = [r for r in rows if r["cik"] == "0000000001"]
+        rows[0]["debt_source_tags"] = "ShortTermBorrowings+LongTermDebtCurrent"
+        rows[0]["current_debt_usd_m"] = data.Decimal("5")
+        concepts = {}
+        for row in rows:
+            for tag, field, instant in [
+                (data.CASH_TAGS[0], "cash_usd_m", True),
+                (data.OCF_TAGS[0], "ocf_ytd_usd_m", False),
+                (data.CAPEX_TAGS[0], "capex_ytd_usd_m", False),
+            ]:
+                value = dict(accn=row["accession"], end=row["period_end"], val=int(row[field] * 1_000_000))
+                if not instant:
+                    value["start"] = "2022-01-01"
+                concepts.setdefault(tag, {"units": {"USD": []}})["units"]["USD"].append(value)
+        concepts["ShortTermBorrowings"] = {
+            "units": {"USD": [dict(accn=rows[0]["accession"], end=rows[0]["period_end"], val=2_000_000)]}
+        }
+        concepts["LongTermDebtCurrent"] = {
+            "units": {"USD": [dict(accn=rows[0]["accession"], end=rows[0]["period_end"], val=3_000_000)]}
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            path = cache / "companyfacts-0000000001.json"
+            path.write_text(json.dumps(dict(cik=1, facts={"us-gaap": concepts})))
+            self.assertEqual(data.crosscheck_api(rows, "unused", cache), [])
+            self.assertIn("current_debt_usd_m", rows[0]["api_verified_fields"])
+
+    def test_ingest_company_builds_quarterly_rows(self):
+        submissions = {
+            "cik": "0000320193",
+            "name": "APPLE INC",
+            "sic": "3571",
+            "sicDescription": "ELECTRONIC COMPUTERS",
+            "filings": {
+                "recent": {
+                    "form": ["10-Q", "10-Q"],
+                    "accessionNumber": ["0000320193-25-000010", "0000320193-25-000020"],
+                    "filingDate": ["2025-01-31", "2025-05-02"],
+                    "reportDate": ["2024-12-28", "2025-03-29"],
+                }
+            },
+        }
+        companyfacts = {
+            "cik": 320193,
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                {"accn": "0000320193-25-000010", "end": "2024-12-28", "val": 30_000_000_000},
+                                {"accn": "0000320193-25-000020", "end": "2025-03-29", "val": 28_000_000_000},
+                            ]
+                        }
+                    },
+                    "DebtCurrent": {
+                        "units": {
+                            "USD": [
+                                {"accn": "0000320193-25-000010", "end": "2024-12-28", "val": 10_000_000_000},
+                                {"accn": "0000320193-25-000020", "end": "2025-03-29", "val": 12_000_000_000},
+                            ]
+                        }
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "units": {
+                            "USD": [
+                                {"accn": "0000320193-25-000010", "start": "2024-09-29", "end": "2024-12-28", "val": 30_000_000_000, "fy": 2025},
+                                {"accn": "0000320193-25-000020", "start": "2024-09-29", "end": "2025-03-29", "val": 54_000_000_000, "fy": 2025},
+                            ]
+                        }
+                    },
+                    "PaymentsToAcquirePropertyPlantAndEquipment": {
+                        "units": {
+                            "USD": [
+                                {"accn": "0000320193-25-000010", "start": "2024-09-29", "end": "2024-12-28", "val": 3_000_000_000, "fy": 2025},
+                                {"accn": "0000320193-25-000020", "start": "2024-09-29", "end": "2025-03-29", "val": 6_000_000_000, "fy": 2025},
+                            ]
+                        }
+                    },
+                }
+            },
+        }
+        rows, audit = ingest_company.build_company_rows(submissions, companyfacts, 2025, 2025)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(audit, [])
+        self.assertEqual(rows[1]["ocf_quarter_usd_m"], data.Decimal("24000"))
+        self.assertEqual(rows[1]["free_cash_flow_usd_m"], data.Decimal("21000"))
+        self.assertEqual(rows[0]["debt_basis"], "consolidated_current_debt")
 
 
 if __name__ == "__main__":

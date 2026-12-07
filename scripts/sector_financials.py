@@ -11,51 +11,49 @@ import re
 import time
 import zipfile
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-VERSION = "sector-v3"
+MAPPINGS_PATH = Path(__file__).resolve().parents[1] / "config" / "xbrl_mappings.json"
 
-# Exact, mutually exclusive business scopes from Ford and GM balance sheets.
-# Each partition must also reconcile against the consolidated current liabilities.
+
+def load_mappings(path=MAPPINGS_PATH):
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+MAPPINGS = load_mappings()
+VERSION = MAPPINGS["version"]
+
+_DEBT_RULES = MAPPINGS["debt_rules"]
 DEBT_PARTITIONS = {
-    "37996": (
-        (("BusinessSegments=CompanyExcludingFordCredit;", "BusinessSegments=FordCredit;"),
-         ("BusinessSegments=CompanyExcludingFordCredit;ConsolidationItems=OperatingSegments;",
-          "BusinessSegments=FordCredit;ConsolidationItems=OperatingSegments;")),
-        ("AccountsPayableAndAccruedLiabilitiesCurrent", "OtherLiabilitiesCurrent"),
-    ),
-    "1467858": (
-        (("BusinessGroup=Automotive;", "BusinessGroup=GmFinancial;"),),
-        ("AccountsPayableCurrent", "AccruedLiabilitiesCurrent"),
-    ),
+    cik: (
+        tuple(tuple(pair) for pair in rule["segment_pairs"]),
+        tuple(rule["other_liability_tags"]),
+    )
+    for cik, rule in _DEBT_RULES["partitions"].items()
 }
-REVENUE_TAGS = (
-    "Revenues",
-    "SalesRevenueNet",
-    "RevenueFromContractWithCustomerExcludingAssessedTax",
-    "RevenueFromContractWithCustomerIncludingAssessedTax",
-)
-CASH_TAGS = ("CashAndCashEquivalentsAtCarryingValue",)
-OCF_TAGS = ("NetCashProvidedByUsedInOperatingActivities",)
-CAPEX_TAGS = ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets")
-REVENUE_LABELS = (
-    "totalrevenues",
-    "totalrevenue",
-    "totalnetsales",
-    "netsales",
-    "netrevenues",
-    "netrevenue",
-    "revenues",
-    "revenue",
-    "salesandrevenues",
-    "salesandrevenue",
-    "totalsalesandrevenues",
-    "sales",
-)
+DEBT_BALANCE_CHECKS = {
+    cik: tuple(rule["other_tags"]) for cik, rule in _DEBT_RULES["balance_checks"].items()
+}
+DEBT_COMPONENT_TAGS = {
+    cik: tuple(rule["debt_tags"]) for cik, rule in _DEBT_RULES["balance_checks"].items()
+}
+REVENUE_TAGS = tuple(MAPPINGS["revenue_tags"])
+CASH_ENTRIES = tuple(MAPPINGS["cash_rules"]["standard_tags"])
+CASH_TAGS = tuple(entry["tag"] for entry in CASH_ENTRIES)
+CASH_BASIS = {entry["tag"]: entry["basis"] for entry in CASH_ENTRIES}
+CASH_OVERRIDES = MAPPINGS["cash_rules"]["cik_overrides"]
+OCF_ENTRIES = tuple(MAPPINGS["ocf_tags"])
+OCF_TAGS = tuple(entry["tag"] for entry in OCF_ENTRIES)
+OCF_BASIS = {entry["tag"]: entry["basis"] for entry in OCF_ENTRIES}
+CAPEX_ENTRIES = tuple(MAPPINGS["capex_tags"])
+CAPEX_TAGS = tuple(entry["tag"] for entry in CAPEX_ENTRIES)
+CAPEX_BASIS = {entry["tag"]: entry["basis"] for entry in CAPEX_ENTRIES}
+REVENUE_LABELS = tuple(MAPPINGS["revenue_labels"])
 KEYS = ("sic", "ranking_year", "cik", "fiscal_quarter")
 MONEY = (
     "annual_revenue_usd_m",
@@ -67,6 +65,12 @@ MONEY = (
     "capex_quarter_usd_m",
     "free_cash_flow_usd_m",
 )
+SEGMENT_MONEY = (
+    "industrial_cash_usd_m",
+    "industrial_current_debt_usd_m",
+    "captive_finance_current_debt_usd_m",
+)
+ALL_MONEY = MONEY + SEGMENT_MONEY
 FIELDS = (
     "sic",
     "industry",
@@ -88,6 +92,9 @@ FIELDS = (
     "cash_usd_m",
     "current_debt_usd_m",
     "cash_to_current_debt",
+    "industrial_cash_usd_m",
+    "industrial_current_debt_usd_m",
+    "captive_finance_current_debt_usd_m",
     "ocf_ytd_usd_m",
     "capex_ytd_usd_m",
     "ocf_quarter_usd_m",
@@ -97,6 +104,10 @@ FIELDS = (
     "debt_source_tags",
     "ocf_source_tag",
     "capex_source_tag",
+    "cash_basis",
+    "debt_basis",
+    "ocf_basis",
+    "capex_basis",
     "api_verified_fields",
     "data_status",
     "review",
@@ -142,7 +153,8 @@ def fetch(url, agent, destination=None):
 
 
 def table(bundle, name):
-    with bundle.open(name) as handle:
+    source = (bundle / name).open("rb") if isinstance(bundle, Path) else bundle.open(name)
+    with source as handle:
         yield from csv.DictReader(io.TextIOWrapper(handle, encoding="utf-8-sig"), delimiter="\t")
 
 
@@ -153,7 +165,7 @@ def normalize(value):
 def read_quarter(path, settings):
     """Keep primary-statement facts for historical industry filers, including delisted filers."""
     records = {}
-    with zipfile.ZipFile(path) as bundle:
+    with (nullcontext(path) if path.is_dir() else zipfile.ZipFile(path)) as bundle:
         for sub in table(bundle, "sub.txt"):
             if (
                 sub["form"] not in ("10-K", "10-Q")
@@ -194,6 +206,9 @@ def read_quarter(path, settings):
                 continue
             segment = num.get("segments")
             if segment:
+                # Retain evidence for unresolved metrics without treating a segment as a total.
+                scoped_key = "|".join((num["tag"], num["version"], num["qtrs"], segment))
+                record.setdefault("scoped_facts", {}).setdefault(scoped_key, []).append(num["value"])
                 partition = DEBT_PARTITIONS.get(record["cik"].lstrip("0"))
                 if (not partition or num["tag"] != "DebtCurrent" or num["qtrs"] != "0"
                         or not num["version"].startswith("us-gaap/")
@@ -233,6 +248,74 @@ def choose(record, tags, quarters, statement):
         if len(values) > 1:
             raise ValueError(f"Conflicting {tag} facts in {record['adsh']}")
     return None, ""
+
+
+def choose_with_basis(record, tags, quarters, statement, basis_map):
+    value, tag = choose(record, tags, quarters, statement)
+    return value, tag, basis_map.get(tag, "") if value is not None else ""
+
+
+def resolve_cash_balance(record):
+    value, tag = choose(record, CASH_TAGS, 0, "BS")
+    if value is not None:
+        return value, tag, CASH_BASIS.get(tag, "cash_and_equivalents"), None
+    cik = record["cik"].lstrip("0")
+    override = CASH_OVERRIDES.get(cik)
+    if override and override["type"] == "label_match_tag":
+        candidates = [
+            (fact(record, line["tag"], line["version"], 0), line["tag"])
+            for line in record["lines"]
+            if line["stmt"] == "BS"
+            and line["tag"] == override["tag"]
+            and normalize(line["plabel"]) == override["plabel"]
+        ]
+        values = {value for value, _ in candidates if value is not None}
+        if len(values) == 1:
+            return next(iter(values)), override["tag"], override["basis"], None
+    if override and override["type"] == "segment_sum_cf_crosscheck":
+        pair = tuple(override["segments"])
+        seg_tag = override["tag"]
+        for line in record["lines"]:
+            if line["stmt"] != "BS" or line["tag"] != seg_tag:
+                continue
+            version = line["version"]
+            amounts = {}
+            for member in pair:
+                values = {
+                    Decimal(v)
+                    for v in record.get("scoped_facts", {}).get(
+                        f"{seg_tag}|{version}|0|{member}", []
+                    )
+                }
+                if len(values) != 1:
+                    break
+                amounts[member] = next(iter(values))
+            if len(amounts) != len(pair) or any(
+                not v.is_finite() or v < 0 for v in amounts.values()
+            ):
+                continue
+            total = sum(amounts.values())
+            for cashflow in record["lines"]:
+                if (
+                    cashflow["stmt"] == "CF"
+                    and cashflow["version"] == version
+                    and cashflow["tag"] == override["cf_tag"]
+                    and normalize(cashflow["plabel"]) == override["cf_plabel"]
+                    and fact(record, cashflow["tag"], version, 0) == total
+                ):
+                    ind_member = override.get("industrial_segment")
+                    ind_cash = amounts.get(ind_member) if ind_member else None
+                    return (
+                        total,
+                        "+".join(f"{seg_tag}[{m}]" for m in pair),
+                        override["basis"],
+                        ind_cash,
+                    )
+    return None, "", "", None
+
+
+def cash_balance(record):
+    return resolve_cash_balance(record)[:2]
 
 
 def annual_revenue(record):
@@ -315,13 +398,105 @@ def filing_url(record):
     return f"https://www.sec.gov/Archives/edgar/data/{int(record['cik'])}/{record['adsh'].replace('-', '')}/{record['adsh']}-index.html"
 
 
-def current_debt(record):
-    total_tags = {"DebtCurrent", "LongTermDebtAndShortTermBorrowingsCurrent"}
-    total_labels = {
-        "totalcurrentdebt", "totaldebtpayablewithinoneyear",
-        "shorttermborrowingsandcurrentportionoflongtermdebt",
-        "shorttermdebtandcurrentportionoflongtermdebt",
-    }
+def _bs_reports(record):
+    reports = {}
+    for line in record["lines"]:
+        if line["stmt"] == "BS":
+            reports.setdefault(line.get("report", ""), []).append(line)
+    return reports
+
+
+def _has_scoped_debt_facts(record, ignored_tags):
+    keywords = tuple(_DEBT_RULES["embedded_debt_label_keywords"])
+    for key, values in record.get("scoped_facts", {}).items():
+        if not values:
+            continue
+        tag, _, qtrs = key.split("|", 2)[:3]
+        if qtrs != "0" or tag in ignored_tags:
+            continue
+        if tag in _DEBT_RULES["total_tags"] or tag in _DEBT_RULES["additive_tags"]:
+            return True
+        if any(kw in tag.lower() for kw in keywords):
+            return True
+    return False
+
+
+def _generic_current_debt_and_zero_check(record):
+    additive_tags = set(_DEBT_RULES["additive_tags"])
+    non_debt_tags = set(_DEBT_RULES["non_debt_current_liability_tags"])
+    ambiguous_tags = set(_DEBT_RULES["ambiguous_other_liability_tags"])
+    asset_tags = set(_DEBT_RULES["asset_boundary_tags"])
+    ignored_asset_debt = set(_DEBT_RULES["ignored_asset_debt_tags"])
+    keywords = tuple(_DEBT_RULES["embedded_debt_label_keywords"])
+    if _has_scoped_debt_facts(record, ignored_asset_debt):
+        return None
+    has_any_bs_debt_text = any(
+        line["tag"] not in ignored_asset_debt
+        and any(kw in (line["tag"] + " " + normalize(line["plabel"])).lower() for kw in keywords)
+        for line in record["lines"]
+        if line["stmt"] == "BS"
+    )
+    additive_candidates = set()
+    zero_candidates = 0
+    for lines in _bs_reports(record).values():
+        if any(not str(line.get("line", "")).isdigit() for line in lines):
+            continue
+        ordered = sorted(lines, key=lambda line: int(line["line"]))
+        liab_idx = [
+            i for i, line in enumerate(ordered)
+            if line["tag"] == "LiabilitiesCurrent" and line["version"].startswith("us-gaap/")
+        ]
+        if len(liab_idx) != 1:
+            continue
+        end_i = liab_idx[0]
+        liab_val = fact(record, ordered[end_i]["tag"], ordered[end_i]["version"], 0)
+        if liab_val is None or liab_val < 0:
+            continue
+        start_i = 0
+        for i in range(end_i):
+            if ordered[i]["tag"] in asset_tags:
+                start_i = i + 1
+        section = ordered[start_i:end_i]
+        if not section:
+            continue
+        debt_vals, non_debt_vals, debt_tags_found = [], [], []
+        valid = True
+        has_ambiguous_other = False
+        for line in section:
+            tag = line["tag"]
+            if tag not in additive_tags and tag not in non_debt_tags:
+                valid = False
+                break
+            val = fact(record, tag, line["version"], 0)
+            if val is None or val < 0:
+                valid = False
+                break
+            if tag in additive_tags:
+                debt_vals.append(val)
+                debt_tags_found.append(tag)
+            else:
+                non_debt_vals.append(val)
+                if tag in ambiguous_tags or any(kw in normalize(line["plabel"]) for kw in keywords):
+                    has_ambiguous_other = True
+        if not valid or sum(debt_vals) + sum(non_debt_vals) != liab_val:
+            continue
+        if debt_tags_found:
+            if len(set(debt_tags_found)) != len(debt_tags_found):
+                continue
+            additive_candidates.add((sum(debt_vals), "+".join(sorted(debt_tags_found))))
+        elif non_debt_vals and not has_ambiguous_other and not has_any_bs_debt_text:
+            zero_candidates += 1
+    if len(additive_candidates) == 1 and zero_candidates == 0:
+        amount, tags = next(iter(additive_candidates))
+        return amount, tags, "additive_current_debt"
+    if zero_candidates >= 1 and not additive_candidates:
+        return Decimal(0), "none", "zero_debt_reconciled"
+    return None
+
+
+def resolve_current_debt(record):
+    total_tags = set(_DEBT_RULES["total_tags"])
+    total_labels = set(_DEBT_RULES["total_labels"])
     totals = {}
     for line in record["lines"]:
         if line["stmt"] != "BS":
@@ -334,11 +509,39 @@ def current_debt(record):
             totals.setdefault(Decimal(raw), set()).add(line["tag"])
     if len(totals) == 1:
         value, tags = next(iter(totals.items()))
-        return value, sorted(tags)[0], ""
+        return value, sorted(tags)[0], "consolidated_current_debt", None, None, ""
     if totals:
-        return None, "", "conflicting consolidated current debt totals"
-    partition = DEBT_PARTITIONS.get(record["cik"].lstrip("0"))
+        return None, "", "", None, None, "conflicting consolidated current debt totals"
+    cik = record["cik"].lstrip("0")
+    other_tags = DEBT_BALANCE_CHECKS.get(cik)
+    if other_tags:
+        reports = _bs_reports(record)
+        debt_tags = DEBT_COMPONENT_TAGS.get(cik, ("ShortTermBorrowings",))
+        required = {"LiabilitiesCurrent", *debt_tags, *other_tags}
+        candidates = set()
+        for lines in reports.values():
+            resolved = {}
+            for tag in required:
+                matches = [line for line in lines if line["tag"] == tag]
+                if tag in ("ShortTermBorrowings", "LiabilitiesCurrent"):
+                    matches = [line for line in matches if line["version"].startswith("us-gaap/")]
+                values = {fact(record, tag, line["version"], 0) for line in matches}
+                if len(values) != 1 or None in values:
+                    break
+                resolved[tag] = next(iter(values))
+            if set(resolved) != required or any(value < 0 for value in resolved.values()):
+                continue
+            components = sum(resolved[tag] for tag in other_tags)
+            debt = sum(resolved[tag] for tag in debt_tags)
+            if resolved["LiabilitiesCurrent"] == components + debt:
+                candidates.add(debt)
+        if len(candidates) == 1:
+            return next(iter(candidates)), "+".join(debt_tags), "balance_sheet_reconciled_debt", None, None, ""
+    partition = DEBT_PARTITIONS.get(cik)
     if partition:
+        partition_rule = _DEBT_RULES["partitions"][cik]
+        ind_members = set(partition_rule.get("industrial_members", []))
+        cap_members = set(partition_rule.get("captive_members", []))
         for version, scoped in record.get("debt_components", {}).items():
             for pair in partition[0]:
                 if set(scoped) != set(pair):
@@ -346,8 +549,8 @@ def current_debt(record):
                 components = [{Decimal(v) for v in scoped[member]} for member in pair]
                 if any(len(values) != 1 for values in components):
                     continue
-                amounts = [next(iter(values)) for values in components]
-                if any(not amount.is_finite() or amount < 0 for amount in amounts):
+                amounts = dict(zip(pair, (next(iter(values)) for values in components)))
+                if any(not amount.is_finite() or amount < 0 for amount in amounts.values()):
                     continue
                 tags = ("LiabilitiesCurrent", *partition[1])
                 bs_tags = {line["tag"] for line in record["lines"]
@@ -355,10 +558,21 @@ def current_debt(record):
                 if not {"DebtCurrent", *tags} <= bs_tags:
                     continue
                 total, first, second = (fact(record, tag, version, 0) for tag in tags)
-                if None not in (total, first, second) and sum(amounts) == total - first - second:
+                if None not in (total, first, second) and sum(amounts.values()) == total - first - second:
                     evidence = "+".join(f"DebtCurrent[{member}]" for member in pair)
-                    return sum(amounts), evidence, ""
-    return None, "", "current debt mapping requires review: no verified consolidated total"
+                    ind_debt = next((amounts[m] for m in pair if m in ind_members), None)
+                    cap_debt = next((amounts[m] for m in pair if m in cap_members), None)
+                    return sum(amounts.values()), evidence, "segment_partition_debt", ind_debt, cap_debt, ""
+    generic = _generic_current_debt_and_zero_check(record)
+    if generic is not None:
+        amount, tags, basis = generic
+        return amount, tags, basis, None, None, ""
+    return None, "", "", None, None, "current debt mapping requires review: no verified consolidated total"
+
+
+def current_debt(record):
+    value, tags, _, _, _, issue = resolve_current_debt(record)
+    return value, tags, issue
 
 
 def quarterly_rows(records, rankings):
@@ -374,7 +588,8 @@ def quarterly_rows(records, rankings):
     rows, errors = [], []
     for selected in rankings:
         prior_ocf, prior_capex = Decimal(0), Decimal(0)
-        prior_capex_tag = None
+        prior_ocf_tag, prior_ocf_basis = None, None
+        prior_capex_tag, prior_capex_basis = None, None
         prior_end = None
         for quarter in range(1, 5):
             key = selected["cik"], selected["ranking_year"], quarter
@@ -384,12 +599,14 @@ def quarterly_rows(records, rankings):
                     dict(check="missing_quarter", cik=key[0], year=key[1], quarter=quarter)
                 )
                 prior_ocf, prior_capex = None, None
+                prior_ocf_tag, prior_ocf_basis = None, None
+                prior_capex_tag, prior_capex_basis = None, None
                 continue
             review = []
-            cash, cash_tag = choose(record, CASH_TAGS, 0, "BS")
-            ocf, ocf_tag = choose(record, OCF_TAGS, quarter, "CF")
-            capex, capex_tag = choose(record, CAPEX_TAGS, quarter, "CF")
-            debt, debt_tags, issue = current_debt(record)
+            cash, cash_tag, cash_basis, ind_cash = resolve_cash_balance(record)
+            ocf, ocf_tag, ocf_basis = choose_with_basis(record, OCF_TAGS, quarter, "CF", OCF_BASIS)
+            capex, capex_tag, capex_basis = choose_with_basis(record, CAPEX_TAGS, quarter, "CF", CAPEX_BASIS)
+            debt, debt_tags, debt_basis, ind_debt, cap_debt, issue = resolve_current_debt(record)
             if issue:
                 review.append(issue)
             for name, value in [
@@ -407,11 +624,15 @@ def quarterly_rows(records, rankings):
                 if value is not None and value < 0:
                     errors.append(dict(check="negative_" + name, accession=record["adsh"]))
             ocf_q = None if ocf is None or prior_ocf is None else ocf - prior_ocf
+            if quarter > 1 and ocf_q is not None and (ocf_tag != prior_ocf_tag or ocf_basis != prior_ocf_basis):
+                ocf_q = None
+                review.append("operating cash flow concept or basis changed between YTD filings")
             capex_q = None if capex is None or prior_capex is None else capex - prior_capex
-            if quarter > 1 and capex_q is not None and capex_tag != prior_capex_tag:
+            if quarter > 1 and capex_q is not None and (capex_tag != prior_capex_tag or capex_basis != prior_capex_basis):
                 capex_q = None
                 review.append("capital spending concept changed between YTD filings")
-            prior_capex_tag = capex_tag
+            prior_ocf_tag, prior_ocf_basis = ocf_tag, ocf_basis
+            prior_capex_tag, prior_capex_basis = capex_tag, capex_basis
             if capex_q is not None and capex_q < 0:
                 review.append("negative quarterly capital spending requires review")
             if (ocf is not None and prior_ocf is None) or (
@@ -449,6 +670,9 @@ def quarterly_rows(records, rankings):
                 cash_usd_m=million(cash),
                 current_debt_usd_m=million(debt),
                 cash_to_current_debt=cash / debt if cash is not None and debt else None,
+                industrial_cash_usd_m=million(ind_cash),
+                industrial_current_debt_usd_m=million(ind_debt),
+                captive_finance_current_debt_usd_m=million(cap_debt),
                 ocf_ytd_usd_m=million(ocf),
                 capex_ytd_usd_m=million(capex),
                 ocf_quarter_usd_m=million(ocf_q),
@@ -460,6 +684,10 @@ def quarterly_rows(records, rankings):
                 debt_source_tags=debt_tags,
                 ocf_source_tag=ocf_tag,
                 capex_source_tag=capex_tag,
+                cash_basis=cash_basis,
+                debt_basis=debt_basis,
+                ocf_basis=ocf_basis,
+                capex_basis=capex_basis,
                 api_verified_fields="",
                 data_status="review" if review else "complete",
                 review="; ".join(review),
@@ -515,7 +743,7 @@ def crosscheck_api(rows, agent, cache):
                 row["period_end"],
             ),
         ]
-        if "+" not in row["debt_source_tags"]:
+        if "+" not in row["debt_source_tags"] and row["debt_source_tags"] not in ("", "none"):
             checks.append(
                 (
                     "current_debt_usd_m",
@@ -560,6 +788,40 @@ def crosscheck_api(rows, agent, cache):
                 )
             else:
                 verified.append(field)
+        # Individually verify additive non-segment debt components when available in Company Facts.
+        if (
+            row["current_debt_usd_m"] is not None
+            and "+" in row["debt_source_tags"]
+            and "[" not in row["debt_source_tags"]
+        ):
+            component_tags = row["debt_source_tags"].split("+")
+            component_sums = []
+            for comp_tag in component_tags:
+                comp_vals = {
+                    Decimal(str(v["val"]))
+                    for v in concepts.get(comp_tag, {}).get("units", {}).get("USD", [])
+                    if v.get("accn") == row["accession"]
+                    and v.get("end") == row["period_end"]
+                    and v.get("start") is None
+                }
+                if len(comp_vals) != 1:
+                    component_sums = []
+                    break
+                component_sums.append(next(iter(comp_vals)))
+            if component_sums:
+                expected = row["current_debt_usd_m"] * Decimal(1_000_000)
+                if sum(component_sums) != expected:
+                    errors.append(
+                        {
+                            "check": "companyfacts_disagreement",
+                            "field": "current_debt_usd_m",
+                            "cik": row["cik"],
+                            "accession": row["accession"],
+                            "period": row["period_end"],
+                        }
+                    )
+                else:
+                    verified.append("current_debt_usd_m")
         row["api_verified_fields"] = ",".join(verified)
     return errors
 
@@ -599,13 +861,64 @@ def industry_directory(agent):
     return result
 
 
+def recovery_queue(rows, records):
+    """Attach filing evidence to missing inputs so each exception has a reproducible next step."""
+    by_accession = {record["adsh"]: record for record in records}
+    definitions = {
+        "cash_usd_m": ("BS", 0, ("cash",)),
+        "current_debt_usd_m": ("BS", 0, ("debt", "borrow", "commercialpaper", "notespayable")),
+        "ocf_ytd_usd_m": ("CF", None, ("operatingactivit", "operating activities")),
+        "capex_ytd_usd_m": ("CF", None, ("capitalexpend", "capital expend", "propertyplant", "productiveassets")),
+    }
+    cases = []
+    for row in rows:
+        record = by_accession[row["accession"]]
+        for field, (statement, duration, words) in definitions.items():
+            if row[field] is not None:
+                continue
+            duration = row["fiscal_quarter"] if duration is None else duration
+            candidates = []
+            seen = set()
+            for line in record["lines"]:
+                text = (line["tag"] + " " + line["plabel"]).lower()
+                if line["stmt"] != statement or not any(word in text for word in words):
+                    continue
+                prefix = f"{line['tag']}|{line['version']}|{duration}"
+                facts = [("", record["facts"].get(prefix, []))]
+                facts.extend((key[len(prefix) + 1:], values)
+                             for key, values in record.get("scoped_facts", {}).items()
+                             if key.startswith(prefix + "|"))
+                for scope, values in facts:
+                    key = (line["tag"], line["version"], scope)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    candidates.append({
+                        "tag": line["tag"], "taxonomy": line["version"],
+                        "label": line["plabel"], "statement": statement,
+                        "report": line["report"], "line": line["line"],
+                        "scope": scope or "undimensioned", "quarters": duration,
+                        "unit": "USD", "values": sorted(set(values)),
+                    })
+            cases.append({
+                "cik": row["cik"], "company": row["company"], "accession": row["accession"],
+                "period_end": row["period_end"], "field": field,
+                "filing_url": row["filing_url"], "review": row["review"],
+                "next_step": "verify_component_scope" if any(
+                    c["scope"] != "undimensioned" and c["values"] for c in candidates
+                ) else "inspect_filing_definition_or_note",
+                "candidates": candidates,
+            })
+    return cases
+
+
 def metric_coverage(rows):
     """Count available observations per industry and field, preserving reported zeros."""
     groups = {}
     for row in rows:
         group = groups.setdefault(row["sic"], {"rows": 0, "available": {}})
         group["rows"] += 1
-        for field in (*MONEY, "cash_to_current_debt"):
+        for field in (*ALL_MONEY, "cash_to_current_debt"):
             counts = group["available"]
             counts[field] = counts.get(field, 0) + int(row[field] is not None)
     return groups
@@ -671,6 +984,7 @@ def extract(settings, agent, cache, out):
         "row_count": len(rows),
         "expected_rows": len(rankings) * 4,
         "metric_coverage": metric_coverage(rows),
+        "recovery_queue": recovery_queue(rows, records),
         "review_rows": sum(r["data_status"] == "review" for r in rows),
         "excluded_revenue_candidates": sum(r["eligibility"] != "eligible" for r in candidates),
     }
@@ -722,7 +1036,7 @@ def load_csv_bundle(folder, settings):
     for row in rows:
         for field in ("ranking_year", "revenue_rank", "fiscal_year", "fiscal_quarter"):
             row[field] = int(row[field])
-        for field in MONEY + ("cash_to_current_debt",):
+        for field in ALL_MONEY + ("cash_to_current_debt",):
             row[field] = Decimal(row[field]) if row[field] else None
             if row[field] is not None and not row[field].is_finite():
                 raise ValueError("Nonfinite value.")
@@ -768,7 +1082,7 @@ def load_csv_bundle(folder, settings):
                 raise ValueError("A complete row has missing metrics or review flags.")
         if row["data_status"] == "review" and not row["review"]:
             raise ValueError("Review row has no explanation.")
-        for field in ("cash_usd_m", "current_debt_usd_m"):
+        for field in ("cash_usd_m", "current_debt_usd_m", "industrial_cash_usd_m", "industrial_current_debt_usd_m", "captive_finance_current_debt_usd_m"):
             if row[field] is not None and row[field] < 0:
                 raise ValueError("Negative balance.")
         ocf, capex, fcf = (
@@ -822,14 +1136,16 @@ def load_csv_bundle(folder, settings):
                     raise ValueError("Inconsistent annual ranking source fields.")
             if previous and row["period_end"] <= previous["period_end"]:
                 raise ValueError("Nonincreasing fiscal periods.")
-            for ytd, amount in [
-                ("ocf_ytd_usd_m", "ocf_quarter_usd_m"),
-                ("capex_ytd_usd_m", "capex_quarter_usd_m"),
+            for ytd, amount, tag_field, basis_field in [
+                ("ocf_ytd_usd_m", "ocf_quarter_usd_m", "ocf_source_tag", "ocf_basis"),
+                ("capex_ytd_usd_m", "capex_quarter_usd_m", "capex_source_tag", "capex_basis"),
             ]:
                 prior = previous[ytd] if previous else Decimal(0)
                 expected = None if row[ytd] is None or prior is None else row[ytd] - prior
-                if (previous and ytd == "capex_ytd_usd_m"
-                        and previous["capex_source_tag"] != row["capex_source_tag"]):
+                if previous and (
+                    previous[tag_field] != row[tag_field]
+                    or previous[basis_field] != row[basis_field]
+                ):
                     expected = None
                 if expected is None:
                     if row[amount] is not None:
