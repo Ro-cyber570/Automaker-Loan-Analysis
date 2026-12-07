@@ -137,7 +137,11 @@ export default function Home() {
       html_url: string | null;
     } | null>(null),
     [auditItems, setAuditItems] = useState<AuditItem[]>([]),
-    [auditLoading, setAuditLoading] = useState(false);
+    [auditLoading, setAuditLoading] = useState(false),
+    [secPickerMatches, setSecPickerMatches] = useState<
+      Array<{ cik: string; ticker: string; title: string }>
+    >([]),
+    [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<Metric>("cash_usd_m"),
     [rules, setRules] = useState<Rules>({ cashDecline: 20, coverage: 1 }),
     [sort, setSort] = useState("review"),
@@ -222,6 +226,23 @@ export default function Home() {
       cancelled = true;
     };
   }, [focused]);
+  useEffect(() => {
+    const q = search.trim();
+    if (!picker || q.length < 1) {
+      setSecPickerMatches([]);
+      setSecSearching(false);
+      return;
+    }
+    setSecSearching(true);
+    const timer = setTimeout(() => {
+      fetch(`/api/tickers/search?q=${encodeURIComponent(q)}`, { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : { items: [] }))
+        .then((payload) => setSecPickerMatches(payload.items || []))
+        .catch(() => setSecPickerMatches([]))
+        .finally(() => setSecSearching(false));
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [search, picker]);
   useEffect(() => {
     const q = tickerQuery.trim();
     if (!ingestOpen || ingestTab !== "company" || q.length < 1) {
@@ -337,11 +358,16 @@ export default function Home() {
         (signals(a, all, rules, stripCaptive).length +
           (a.data_status === "review" ? 1 : 0))
   );
-  const filteredDirectory = directory.filter((r) =>
-    (r.company + " " + r.cik + " " + industryName(r.sic))
-      .toLowerCase()
-      .includes(search.toLowerCase())
+  const secMatchedCiks = new Set(secPickerMatches.map((m) => m.cik));
+  const filteredDirectory = directory.filter(
+    (r) =>
+      (r.company + " " + r.cik + " " + industryName(r.sic))
+        .toLowerCase()
+        .includes(search.toLowerCase()) ||
+      (search.trim().length > 0 && secMatchedCiks.has(r.cik))
   );
+  const loadedCiks = new Set(directory.map((r) => r.cik));
+  const unloadedSecMatches = secPickerMatches.filter((m) => !loadedCiks.has(m.cik));
   const toggle = (id: string) =>
     setSelected((previous) => {
       const existing = previous,
@@ -654,14 +680,14 @@ export default function Home() {
                     <Search size={17} />
                     <input
                       autoFocus
-                      placeholder="Search company, CIK or industry…"
+                      placeholder="Search any SEC ticker, company, or CIK…"
                       aria-label="Search companies"
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
                     />
                   </div>
                   <div className="picker-meta">
-                    {filteredDirectory.length} available companies
+                    {filteredDirectory.length} loaded · SEC universe enabled
                     <button onClick={() => setSelected([])}>
                       Show all companies
                     </button>
@@ -685,15 +711,50 @@ export default function Home() {
                         </span>
                       </button>
                     ))}
-                    {!filteredDirectory.length && (
+                    {search.trim().length > 0 && (
+                      <>
+                        <div className="picker-section-label">
+                          {secSearching
+                            ? "Searching SEC EDGAR universe…"
+                            : `SEC EDGAR universe (${unloadedSecMatches.length} not in Neon)`}
+                        </div>
+                        {unloadedSecMatches.map((m) => (
+                          <button
+                            key={"sec-" + m.cik}
+                            onClick={() => {
+                              setPicker(false);
+                              setIngestTab("company");
+                              setChosenCik(m.cik);
+                              setChosenLabel(
+                                m.ticker ? `${m.ticker} — ${m.title}` : m.title
+                              );
+                              setTickerQuery(m.ticker || m.title);
+                              setIngestError("");
+                              setIngestOpen(true);
+                            }}
+                          >
+                            <span className="sec-pill">
+                              <Plus size={12} />
+                            </span>
+                            <span>
+                              <strong>
+                                {m.ticker ? `${m.ticker} · ` : ""}
+                                {m.title}
+                              </strong>
+                              <small>CIK {m.cik} · Click to ingest to Neon</small>
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {!filteredDirectory.length && !unloadedSecMatches.length && !secSearching && (
                       <p className="empty-inline">
-                        No matching company in this loaded dataset.
+                        No matching company found in loaded data or SEC EDGAR.
                       </p>
                     )}
                   </div>
                   <div className="picker-footer">
-                    Companies reflect annual peer group membership. Historical
-                    coverage can vary.
+                    Select loaded companies to filter, or pick any SEC issuer to ingest.
                   </div>
                 </div>
               )}

@@ -90,14 +90,22 @@ export async function GET(request: Request) {
   }
   const items = await loadSecTickers();
   const qNoZeros = q.replace(/^0+/, "");
-  const matches = items
-    .filter(
-      (item) =>
-        item.ticker.toUpperCase().startsWith(q) ||
-        item.title.toUpperCase().includes(q) ||
-        item.cik.endsWith(q) ||
-        (qNoZeros && item.cik.replace(/^0+/, "") === qNoZeros)
-    )
-    .slice(0, 15);
-  return Response.json({ items: matches }, { headers });
+  const scored: Array<{ score: number; item: TickerEntry }> = [];
+  for (const item of items) {
+    const t = item.ticker.toUpperCase();
+    const title = item.title.toUpperCase();
+    let score = 0;
+    if (t === q || (qNoZeros && item.cik.replace(/^0+/, "") === qNoZeros)) score = 100;
+    else if (t.startsWith(q)) score = 80;
+    else if (title.startsWith(q)) score = 60;
+    else if (title.includes(q)) score = 40;
+    else if (item.cik.endsWith(q)) score = 20;
+    if (score > 0) scored.push({ score, item });
+  }
+  scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));
+  const matches = scored.slice(0, 15).map((s) => s.item);
+  return Response.json(
+    { items: matches, universe: cachedTickers ? "sec" : "snapshot" },
+    { headers }
+  );
 }
