@@ -136,6 +136,44 @@ class SectorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous consolidated annual revenue"):
             data.annual_revenue(record)
 
+    def test_partial_or_conflicting_debt_is_not_a_total(self):
+        record = filing(1, 2021, 1, 100)
+        direct = next(line for line in record["lines"] if line["tag"] == "DebtCurrent")
+        component = dict(direct, tag="ShortTermBorrowings", plabel="Short-term borrowings")
+        record["lines"].append(component)
+        record["facts"]["ShortTermBorrowings|us-gaap/2021|0"] = ["2000000"]
+        self.assertEqual(data.current_debt(record)[0], 5_000_000)
+        record["facts"]["DebtCurrent|us-gaap/2021|0"].append("6000000")
+        self.assertIn("conflicting", data.current_debt(record)[2])
+        record["lines"].remove(direct)
+        self.assertIsNone(data.current_debt(record)[0])
+
+    def test_capex_concept_change_flags_only_incompatible_differences(self):
+        settings, records, selected, candidates, _ = fixture()
+        for record in records:
+            if record["cik"] == "3" and record["fy"] == "2021" and record["fp"] != "Q1":
+                line = next(p for p in record["lines"] if p["tag"] == data.CAPEX_TAGS[0])
+                q = 4 if record["fp"] == "FY" else int(record["fp"][1])
+                line["tag"] = data.CAPEX_TAGS[1]
+                record["facts"][f"{line['tag']}|us-gaap/2021|{q}"] = record["facts"].pop(
+                    f"{data.CAPEX_TAGS[0]}|us-gaap/2021|{q}"
+                )
+        rows, errors = data.quarterly_rows(records, selected)
+        self.assertFalse(errors)
+        quarters = [r for r in rows if r["cik"] == "0000000003" and r["fiscal_year"] == 2021]
+        self.assertEqual([r["capex_quarter_usd_m"] for r in quarters], [2, None, 2, 2])
+        self.assertIsNone(quarters[1]["free_cash_flow_usd_m"])
+        self.assertIn("concept changed", quarters[1]["review"])
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            bundle(folder, settings, selected, candidates, rows)
+            data.load_csv_bundle(folder, settings)
+        quarters[0]["cash_usd_m"] = 0
+        coverage = data.metric_coverage(quarters)["2834"]
+        self.assertEqual(coverage["rows"], 4)
+        self.assertEqual(coverage["available"]["cash_usd_m"], 4)
+        self.assertEqual(coverage["available"]["free_cash_flow_usd_m"], 3)
+
     def test_yearly_selection_rotates(self):
         _, _, selected, _, _ = fixture()
         by_year = {

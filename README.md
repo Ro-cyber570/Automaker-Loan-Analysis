@@ -38,7 +38,7 @@ FY2021 membership uses FY2021 revenue. FY2022 is ranked independently. These are
 
 Quarterly operating cash flow and capital spending are derived from successive YTD values within the same company/fiscal year. An unavailable prior value propagates to an unavailable quarterly value. Capital spending follows the reported source concept, identified in `capex_source_tag`. Review source definitions when comparing firms.
 
-Cash uses cash and cash equivalents at carrying value. Current debt uses a resolved reported current-debt total, or unambiguous current-debt lines on the balance sheet. Potential overlap between borrowing components is flagged. Segment-only totals, custom concepts and other ambiguous mappings can require manual review. Missing values are represented as NULL, with `data_status=review` and an explanation. NULLs preserve unavailable values explicitly.
+Cash uses cash and cash equivalents at carrying value. Current debt requires a consolidated balance-sheet total with a recognized concept or total label. Conflicting totals and standalone borrowing components require review. Quarterly capital spending and free cash flow remain unavailable across a change in the YTD capital-spending concept. The next consecutive pair using the same concept can produce a quarterly value again. Segment-only totals, custom concepts and other ambiguous mappings can require manual review. Missing values are represented as NULL, with `data_status=review` and an explanation. NULLs preserve unavailable values explicitly.
 
 A second check compares resolved standard financial concepts with Company Facts using the exact CIK, accession, period, USD unit and fiscal start date when available. `api_verified_fields` lists the successful comparisons. Conflicting values block the dataset. Custom and dimensional concepts can require additional source review.
 
@@ -53,6 +53,8 @@ The source run uploads these files for seven days.
 - `sector-financials.csv` gives selected company-quarter facts and review status.
 - `validation.json` gives row counts, mapping-review counts and blocking errors.
 - `manifest.json` records the inputs, selection methodology, source URLs and CSV checksums.
+
+In sector-v2, validation.json includes metric_coverage by SIC. Compare each field’s available count with the selected row count before comparing peer groups. The versioned dataset signature requests a fresh extraction on the next automatic load.
 
 The first extraction scans historical SEC quarterly bulk datasets, including adjacent calendar years needed for fiscal calendars. It can download several gigabytes and take substantially longer than the original three-company run. Later matching requests can skip extraction after the loaded values reconcile. Changing industries, years or top-N changes the dataset signature.
 

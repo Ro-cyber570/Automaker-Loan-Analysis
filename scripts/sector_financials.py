@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-VERSION = "sector-v1"
+VERSION = "sector-v2"
 REVENUE_TAGS = (
     "Revenues",
     "SalesRevenueNet",
@@ -292,51 +292,28 @@ def filing_url(record):
 
 
 def current_debt(record):
-    direct, tag = choose(
-        record, ("DebtCurrent", "LongTermDebtAndShortTermBorrowingsCurrent"), 0, "BS"
-    )
-    if direct is not None:
-        return direct, tag, ""
-    # Only unambiguous current-debt line items are added; parent/component overlaps require review.
-    patterns = (
-        "shorttermdebt",
-        "shorttermborrowings",
-        "commercialpaper",
-        "currentportionoflongtermdebt",
-        "longtermdebtcurrent",
-        "currentmaturitiesoflongtermdebt",
-        "debtpayablewithinoneyear",
-        "debtwithinoneyear",
-        "debtcurrentportion",
+    total_tags = {"DebtCurrent", "LongTermDebtAndShortTermBorrowingsCurrent"}
+    total_labels = {
+        "totalcurrentdebt", "totaldebtpayablewithinoneyear",
         "shorttermborrowingsandcurrentportionoflongtermdebt",
-        "currentportionoflongtermdebtandfinanceleaseobligations",
-        "debtduewithinoneyear",
-        "currentportionofdebtandfinanceleases",
         "shorttermdebtandcurrentportionoflongtermdebt",
-    )
-    found = {}
+    }
+    totals = {}
     for line in record["lines"]:
         if line["stmt"] != "BS":
             continue
-        label = re.sub(r"\(.*?\)", "", line["plabel"])
-        standard_current_tags = {
-            "LongTermDebtCurrent",
-            "LongTermDebtAndCapitalLeaseObligationsCurrent",
-            "LongTermDebtAndFinanceLeaseObligationsCurrent",
-            "ShortTermBorrowings",
-            "CommercialPaper",
-            "CommercialPaperAndBankLoans",
-        }
-        if normalize(label) not in patterns and line["tag"] not in standard_current_tags:
+        standard_total = line["version"].startswith("us-gaap/") and line["tag"] in total_tags
+        if not standard_total and normalize(line["plabel"]) not in total_labels:
             continue
-        value = fact(record, line["tag"], line["version"], 0)
-        if value is not None:
-            found[line["tag"]] = value
-    if not found:
-        return None, "", "current debt mapping requires review"
-    if "ShortTermBorrowings" in found and "CommercialPaper" in found:
-        return None, "", "potential overlap between short-term borrowing and commercial-paper rows"
-    return sum(found.values()), "+".join(sorted(found)), ""
+        key = f"{line['tag']}|{line['version']}|0"
+        for raw in record["facts"].get(key, []):
+            totals.setdefault(Decimal(raw), set()).add(line["tag"])
+    if len(totals) == 1:
+        value, tags = next(iter(totals.items()))
+        return value, sorted(tags)[0], ""
+    if totals:
+        return None, "", "conflicting consolidated current debt totals"
+    return None, "", "current debt mapping requires review: no verified consolidated total"
 
 
 def quarterly_rows(records, rankings):
@@ -352,6 +329,7 @@ def quarterly_rows(records, rankings):
     rows, errors = [], []
     for selected in rankings:
         prior_ocf, prior_capex = Decimal(0), Decimal(0)
+        prior_capex_tag = None
         prior_end = None
         for quarter in range(1, 5):
             key = selected["cik"], selected["ranking_year"], quarter
@@ -385,6 +363,10 @@ def quarterly_rows(records, rankings):
                     errors.append(dict(check="negative_" + name, accession=record["adsh"]))
             ocf_q = None if ocf is None or prior_ocf is None else ocf - prior_ocf
             capex_q = None if capex is None or prior_capex is None else capex - prior_capex
+            if quarter > 1 and capex_q is not None and capex_tag != prior_capex_tag:
+                capex_q = None
+                review.append("capital spending concept changed between YTD filings")
+            prior_capex_tag = capex_tag
             if capex_q is not None and capex_q < 0:
                 review.append("negative quarterly capital spending requires review")
             if (ocf is not None and prior_ocf is None) or (
@@ -572,6 +554,18 @@ def industry_directory(agent):
     return result
 
 
+def metric_coverage(rows):
+    """Count available observations per industry and field, preserving reported zeros."""
+    groups = {}
+    for row in rows:
+        group = groups.setdefault(row["sic"], {"rows": 0, "available": {}})
+        group["rows"] += 1
+        for field in (*MONEY, "cash_to_current_debt"):
+            counts = group["available"]
+            counts[field] = counts.get(field, 0) + int(row[field] is not None)
+    return groups
+
+
 def extract(settings, agent, cache, out):
     cache.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
@@ -631,6 +625,7 @@ def extract(settings, agent, cache, out):
         "errors": errors,
         "row_count": len(rows),
         "expected_rows": len(rankings) * 4,
+        "metric_coverage": metric_coverage(rows),
         "review_rows": sum(r["data_status"] == "review" for r in rows),
         "excluded_revenue_candidates": sum(r["eligibility"] != "eligible" for r in candidates),
     }
@@ -788,6 +783,9 @@ def load_csv_bundle(folder, settings):
             ]:
                 prior = previous[ytd] if previous else Decimal(0)
                 expected = None if row[ytd] is None or prior is None else row[ytd] - prior
+                if (previous and ytd == "capex_ytd_usd_m"
+                        and previous["capex_source_tag"] != row["capex_source_tag"]):
+                    expected = None
                 if expected is None:
                     if row[amount] is not None:
                         raise ValueError("Quarterly flow has missing YTD inputs.")
