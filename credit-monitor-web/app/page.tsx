@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
   BarChart,
+  Brush,
   CartesianGrid,
   Line,
   LineChart,
@@ -36,11 +37,14 @@ import {
   Menu,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   TriangleAlert,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   AuditItem,
@@ -198,6 +202,9 @@ export default function Home() {
     [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<Metric>("cash_usd_m"),
     [showAllChart, setShowAllChart] = useState(true),
+    [yZoom, setYZoom] = useState<number>(1),
+    [showTimeBrush, setShowTimeBrush] = useState(false),
+    [focusedSeries, setFocusedSeries] = useState<string | null>(null),
     [railTooltip, setRailTooltip] = useState<{ label: string; top: number } | null>(null),
     [rules, setRules] = useState<Rules>({ cashDecline: 20, coverage: 1 }),
     [sort, setSort] = useState("review"),
@@ -525,11 +532,7 @@ export default function Home() {
   const percent = rows.length
     ? Math.round(((rows.length - reviewRows.length) / rows.length) * 100)
     : 0;
-  const latestDate = latest
-      .map((r) => r.period_end)
-      .sort()
-      .at(-1),
-    chartCompanies = showAllChart ? latest : latest.slice(0, 8);
+  const latestDate = latest.map((r) => r.period_end).sort().at(-1);
   const chartData = useMemo(() => {
     const periods = new Map<string, Record<string, unknown>>();
     for (let y = start; y <= end; y++) {
@@ -556,6 +559,42 @@ export default function Home() {
       String(a.period).localeCompare(String(b.period))
     );
   }, [data, selected, start, end, industry, metric, stripCaptive]);
+  const availableChartCompanies = latest.filter((company) =>
+    chartData.some((point) => typeof point[company.cik] === "number")
+  );
+  const chartCompanies = showAllChart ? availableChartCompanies : availableChartCompanies.slice(0, 8);
+  const missingChartCompanies = latest.length - availableChartCompanies.length;
+  const { yDomain, yTickMax } = useMemo(() => {
+    const ciks = focusedSeries
+      ? chartCompanies.filter((c) => c.cik === focusedSeries).map((c) => c.cik)
+      : chartCompanies.map((c) => c.cik);
+    const activeCiks = ciks.length ? ciks : chartCompanies.map((c) => c.cik);
+    let maxV = 0;
+    let minV = 0;
+    let found = false;
+    for (const point of chartData) {
+      for (const cik of activeCiks) {
+        const v = point[cik];
+        if (typeof v === "number" && Number.isFinite(v)) {
+          if (!found || v > maxV) maxV = v;
+          if (!found || v < minV) minV = v;
+          found = true;
+        }
+      }
+    }
+    if (!found || yZoom <= 1) {
+      return {
+        yDomain: ["auto", "auto"] as [string | number, string | number],
+        yTickMax: maxV,
+      };
+    }
+    const ceiling = maxV > 0 ? maxV / yZoom : 100 / yZoom;
+    const floor = minV < 0 ? minV / yZoom : 0;
+    return {
+      yDomain: [floor, ceiling] as [number, number],
+      yTickMax: ceiling,
+    };
+  }, [chartData, chartCompanies, yZoom, focusedSeries]);
   const flowData = useMemo(() => {
     const grouped = new Map<string, Row[]>();
     for (const r of rows) {
@@ -1473,23 +1512,65 @@ export default function Home() {
                           <h2>Financial position over time</h2>
                           <p>Compare reported company-quarter values</p>
                         </div>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                          {latest.length > 8 && (
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          {availableChartCompanies.length > 8 && (
                             <button
                               type="button"
                               className={"toggle-pill " + (showAllChart ? "active" : "")}
                               onClick={() => setShowAllChart((v) => !v)}
                             >
-                              {showAllChart ? `All (${latest.length})` : "Top 8"}
+                              {showAllChart ? `All (${availableChartCompanies.length})` : "First 8"}
                             </button>
                           )}
+                          <div className="zoom-controls" role="group" aria-label="Chart Y-axis zoom">
+                            <button
+                              type="button"
+                              onClick={() => setYZoom((z) => Math.min(16, z * 2))}
+                              disabled={yZoom >= 16 || chartCompanies.length === 0}
+                              title="Zoom in vertically to separate clustered lower values"
+                              aria-label="Zoom in vertically"
+                            >
+                              <ZoomIn size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setYZoom((z) => Math.max(1, z / 2))}
+                              disabled={yZoom <= 1}
+                              title="Zoom out vertically"
+                              aria-label="Zoom out vertically"
+                            >
+                              <ZoomOut size={14} />
+                            </button>
+                            {yZoom > 1 && (
+                              <>
+                                <span className="zoom-badge">{yZoom}×</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setYZoom(1)}
+                                  title="Reset vertical zoom"
+                                  aria-label="Reset vertical zoom"
+                                >
+                                  <RotateCcw size={13} />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className={"toggle-pill " + (showTimeBrush ? "active" : "")}
+                            onClick={() => setShowTimeBrush((v) => !v)}
+                            title="Show horizontal timeline range slider"
+                          >
+                            Time zoom
+                          </button>
                           <label className="select-wrap compact">
                           <span className="sr-only">Chart metric</span>
                           <select
                             value={metric}
-                            onChange={(e) =>
-                              setMetric(e.target.value as Metric)
-                            }
+                            onChange={(e) => {
+                              setMetric(e.target.value as Metric);
+                              setYZoom(1);
+                            }}
                           >
                             {Object.entries(metricLabels).map(
                               ([key, label]) => (
@@ -1507,9 +1588,21 @@ export default function Home() {
                         {metric === "cash_to_current_debt"
                           ? "Cash / current debt (×)"
                           : "USD billions"}
+                        {yZoom > 1 && ` · Y-zoom ${yZoom}× (values above ceiling clipped)`}
+                        {focusedSeries && (
+                          <>
+                            {" · Focused: "}
+                            {shortName(
+                              chartCompanies.find((c) => c.cik === focusedSeries)?.company || ""
+                            )}
+                          </>
+                        )}
                       </div>
-                      <div className="line-chart-container">
-                        <ResponsiveContainer width="100%" height="100%">
+                      <div className={"line-chart-container" + (showTimeBrush ? " with-brush" : "")}>
+                        {chartCompanies.length === 0 ? (
+                          <ChartEmpty title="No reported values for this metric"
+                            detail="Choose another metric or company. Filing notes are available in Data quality." />
+                        ) : <ResponsiveContainer width="100%" height="100%">
                           <LineChart
                             data={chartData}
                             margin={{
@@ -1532,65 +1625,104 @@ export default function Home() {
                               minTickGap={55}
                             />
                             <YAxis
+                              domain={yDomain}
+                              allowDataOverflow={yZoom > 1}
                               tick={{ fontSize: 12, fill: "#7e8986" }}
                               tickLine={false}
                               axisLine={false}
-                              tickFormatter={(v) =>
-                                metric === "cash_to_current_debt"
-                                  ? String(v)
-                                  : "$" + (Number(v) / 1000).toFixed(0) + "B"
-                              }
-                            />
-                            <Tooltip
-                              contentStyle={{
-                                borderRadius: 12,
-                                border: "1px solid #e4eae7",
-                                fontSize: 13,
+                              tickFormatter={(v) => {
+                                const n = Number(v);
+                                if (metric === "cash_to_current_debt") {
+                                  return yTickMax > 0 && yTickMax < 5 ? n.toFixed(1) : String(Math.round(n * 10) / 10);
+                                }
+                                if (yZoom > 1 && yTickMax < 5000) {
+                                  return Math.abs(n) < 1000
+                                    ? "$" + Math.round(n) + "M"
+                                    : "$" + (n / 1000).toFixed(1) + "B";
+                                }
+                                return "$" + (n / 1000).toFixed(0) + "B";
                               }}
-                              formatter={(v, name) => [
-                                metric === "cash_to_current_debt"
-                                  ? ratio(Number(v))
-                                  : money(Number(v)),
-                                shortName(
-                                  directory.find((c) => c.cik === String(name))
-                                    ?.company || String(name)
-                                ),
-                              ]}
                             />
-                            {chartCompanies.map((c, i) => (
-                              <Line
-                                key={c.cik}
-                                type="linear"
-                                dataKey={c.cik}
-                                name={c.cik}
-                                stroke={colors[i % colors.length]}
-                                strokeWidth={2.3}
-                                dot={{ r: 2.4, strokeWidth: 0, fill: colors[i % colors.length] }}
-                                activeDot={{
-                                  r: 5,
-                                  strokeWidth: 3,
-                                  stroke: "#fff",
-                                }}
-                                connectNulls={false}
+                            <Tooltip filterNull={false}
+                              content={({ active, label }) => (
+                                <TrendTooltip active={active} metric={metric}
+                                  point={chartData.find((point) => point.period === label)}
+                                  companies={chartCompanies} />
+                              )} />
+                            {chartCompanies.map((c, i) => {
+                              const isFocused = focusedSeries === c.cik;
+                              const isDimmed = focusedSeries !== null && !isFocused;
+                              return (
+                                <Line
+                                  key={c.cik}
+                                  type="linear"
+                                  dataKey={c.cik}
+                                  name={c.cik}
+                                  stroke={colors[i % colors.length]}
+                                  strokeWidth={isFocused ? 3.2 : 2.3}
+                                  strokeOpacity={isDimmed ? 0.16 : 1}
+                                  dot={
+                                    isDimmed
+                                      ? false
+                                      : { r: isFocused ? 3 : 2.4, strokeWidth: 0, fill: colors[i % colors.length] }
+                                  }
+                                  activeDot={{
+                                    r: 5,
+                                    strokeWidth: 3,
+                                    stroke: "#fff",
+                                  }}
+                                  connectNulls={false}
+                                />
+                              );
+                            })}
+                            {showTimeBrush && (
+                              <Brush
+                                dataKey="period"
+                                height={24}
+                                stroke="#2c7e68"
+                                fill="#f4f7f4"
+                                travellerWidth={8}
                               />
-                            ))}
+                            )}
                           </LineChart>
-                        </ResponsiveContainer>
+                        </ResponsiveContainer>}
                       </div>
                       <div className="chart-legend">
-                        {chartCompanies.map((c, i) => (
-                          <span key={c.cik}>
-                            <i
-                              style={{ background: colors[i % colors.length] }}
-                            />
-                            {shortName(c.company)}
-                          </span>
-                        ))}
+                        {chartCompanies.map((c, i) => {
+                          const isFocused = focusedSeries === c.cik;
+                          const isDimmed = focusedSeries !== null && !isFocused;
+                          return (
+                            <button
+                              type="button"
+                              key={c.cik}
+                              className={
+                                "legend-item" +
+                                (isFocused ? " is-focused" : "") +
+                                (isDimmed ? " is-dimmed" : "")
+                              }
+                              onClick={() =>
+                                setFocusedSeries((prev) => (prev === c.cik ? null : c.cik))
+                              }
+                              title={
+                                isFocused
+                                  ? "Click to show all companies"
+                                  : "Click to highlight this company"
+                              }
+                            >
+                              <i
+                                style={{ background: colors[i % colors.length] }}
+                              />
+                              {shortName(c.company)}
+                            </button>
+                          );
+                        })}
                       </div>
                       <div className="panel-footnote">
-                        {!showAllChart && latest.length > 8
-                          ? `Showing the first 8 of ${latest.length} companies alphabetically. Switch to All (${latest.length}) or narrow your selection.`
-                          : `Showing ${chartCompanies.length} ${chartCompanies.length === 1 ? "company" : "companies"}. Gaps indicate unavailable SEC disclosures or years outside peer membership.`}
+                        Showing {chartCompanies.length} of {availableChartCompanies.length} available company series.
+                        {missingChartCompanies > 0 && (
+                          <> {missingChartCompanies} {missingChartCompanies === 1 ? "company has" : "companies have"} no reported values for this metric.</>
+                        )}
+                        {" "}Gaps mark missing disclosures or periods outside the loaded history.
                       </div>
                     </section>
                     <section className="panel attention-panel">
@@ -1670,7 +1802,10 @@ export default function Home() {
                         </div>
                       </div>
                       <div className="flow-chart">
-                        <ResponsiveContainer width="100%" height="100%">
+                        {!flowData.some((point) => point.ocf != null || point.capex != null) ? (
+                          <ChartEmpty title="Cash-flow data is unavailable for this selection"
+                            detail="Choose another company or period to compare reported cash flows." />
+                        ) : <ResponsiveContainer width="100%" height="100%">
                           <BarChart
                             data={flowData}
                             margin={{ left: -10, right: 14 }}
@@ -1691,24 +1826,11 @@ export default function Home() {
                                 "$" + (Number(v) / 1000).toFixed(0) + "B"
                               }
                             />
-                            <Tooltip
-                              formatter={(v, name, item) => {
-                                const payload = item?.payload as
-                                  | { ocfCount?: number; capexCount?: number; totalCount?: number }
-                                  | undefined;
-                                const isOcf = name === "ocf";
-                                const count = isOcf ? payload?.ocfCount : payload?.capexCount;
-                                const total = payload?.totalCount;
-                                const cov =
-                                  count != null && total != null && count < total
-                                    ? ` (${count}/${total} companies)`
-                                    : "";
-                                return [
-                                  money(Number(v)),
-                                  (isOcf ? "Operating cash flow" : "Capital spending") + cov,
-                                ];
-                              }}
-                            />
+                            <Tooltip filterNull={false}
+                              content={({ active, label }) => (
+                                <CashFlowTooltip active={active}
+                                  point={flowData.find((point) => point.period === label)} />
+                              )} />
                             <ReferenceLine y={0} stroke="#dce3df" />
                             <Bar
                               dataKey="ocf"
@@ -1721,7 +1843,7 @@ export default function Home() {
                               radius={[3, 3, 0, 0]}
                             />
                           </BarChart>
-                        </ResponsiveContainer>
+                        </ResponsiveContainer>}
                       </div>
                       <div className="chart-legend flow-legend">
                         <span>
@@ -2184,16 +2306,21 @@ export default function Home() {
             </div>
             <div className="detail-grid">
               {[
-                ["Cash & equivalents", money(liq.cash)],
-                ["Current debt", money(liq.debt)],
-                ["Cash / current debt", ratio(liq.coverage)],
-                ["Operating cash flow", money(focused.ocf_quarter_usd_m)],
-                ["Capital spending", money(focused.capex_quarter_usd_m)],
-                ["Free cash flow", money(focused.free_cash_flow_usd_m)],
-              ].map(([label, value]) => (
+                { label: "Cash & equivalents", value: liq.cash },
+                { label: "Current debt", value: liq.debt },
+                { label: "Cash / current debt", value: liq.coverage, isRatio: true },
+                { label: "Operating cash flow", value: focused.ocf_quarter_usd_m },
+                { label: "Capital spending", value: focused.capex_quarter_usd_m },
+                { label: "Free cash flow", value: focused.free_cash_flow_usd_m },
+              ].map(({ label, value, isRatio }) => (
                 <div key={label}>
                   <span>{label}</span>
-                  <strong>{value}</strong>
+                  <strong>
+                    <FinancialValue value={value} format={isRatio ? "ratio" : "money"}
+                      reason={isRatio && liq.debt === 0
+                        ? "No current debt reported. The coverage ratio is undefined."
+                        : missingMetricReason(focused, label)} />
+                  </strong>
                 </div>
               ))}
             </div>
@@ -2797,6 +2924,108 @@ export default function Home() {
     </div>
   );
 }
+function missingMetricReason(row: Row, metric: string) {
+  const explanation = row.review ||
+    "The filing does not provide a verified value for this metric and scope.";
+  return `${metric} is unavailable. ${explanation}`;
+}
+
+function FinancialValue({
+  value,
+  format = "money",
+  reason = "No reported value for this period.",
+}: {
+  value: number | null | undefined;
+  format?: "money" | "ratio";
+  reason?: string;
+}) {
+  if (value == null) {
+    return (
+      <span className="metric-missing" title={reason} aria-label={reason} tabIndex={0}>
+        {"\u2014"}
+      </span>
+    );
+  }
+  return <>{format === "ratio" ? ratio(value) : money(value)}</>;
+}
+
+function ChartEmpty({ title, detail }: { title: string; detail: string }) {
+  return (
+    <div className="chart-empty" role="status">
+      <ChartColumn size={26} aria-hidden="true" />
+      <strong>{title}</strong>
+      <p>{detail}</p>
+    </div>
+  );
+}
+
+function TrendTooltip({
+  active,
+  point,
+  companies,
+  metric,
+}: {
+  active?: boolean;
+  point?: Record<string, unknown>;
+  companies: Row[];
+  metric: Metric;
+}) {
+  if (!active || !point) return null;
+  return (
+    <div className="financial-tooltip">
+      <strong>{String(point.period)}</strong>
+      {companies.map((company, index) => {
+        const value = point[company.cik];
+        return (
+          <div className="financial-tooltip-row" key={company.cik}>
+            <span>
+              <i style={{ background: colors[index % colors.length] }} />
+              {shortName(company.company)}
+            </span>
+            <FinancialValue
+              value={typeof value === "number" ? value : null}
+              format={metric === "cash_to_current_debt" ? "ratio" : "money"}
+            />
+          </div>
+        );
+      })}
+      <small>{"\u2014"} No reported value for this period</small>
+    </div>
+  );
+}
+
+function CashFlowTooltip({
+  active,
+  point,
+}: {
+  active?: boolean;
+  point?: {
+    period: string;
+    ocf: number | null;
+    capex: number | null;
+    ocfCount: number;
+    capexCount: number;
+    totalCount: number;
+  };
+}) {
+  if (!active || !point) return null;
+  return (
+    <div className="financial-tooltip">
+      <strong>{point.period}</strong>
+      <div className="financial-tooltip-row">
+        <span>Operating cash flow</span>
+        <FinancialValue value={point.ocf} />
+      </div>
+      <small>{point.ocfCount} of {point.totalCount} companies reported</small>
+      <div className="financial-tooltip-row">
+        <span>Capital spending</span>
+        <FinancialValue value={point.capex} />
+      </div>
+      <small>{point.capexCount} of {point.totalCount} companies reported</small>
+    </div>
+  );
+}
+
 function Kpi({
   icon,
   label,
@@ -2923,7 +3152,7 @@ function CompanyTable({
                       "numeric " + (liq.cash == null ? "unavailable" : "")
                     }
                   >
-                    {money(liq.cash)}
+                    <FinancialValue value={liq.cash} reason={missingMetricReason(r, "Cash")} />
                     {changes.qoq.basisMismatch ? (
                       <span className="delta-pill warn">Basis</span>
                     ) : changes.qoq.pct != null ? (
@@ -2942,14 +3171,15 @@ function CompanyTable({
                       "numeric " + (liq.debt == null ? "unavailable" : "")
                     }
                   >
-                    {money(liq.debt)}
+                    <FinancialValue value={liq.debt} reason={missingMetricReason(r, "Current debt")} />
                   </td>
                   <td
                     className={
                       "numeric " + (liq.coverage == null ? "unavailable" : "")
                     }
                   >
-                    {ratio(liq.coverage)}
+                    <FinancialValue value={liq.coverage} format="ratio"
+                      reason={liq.debt === 0 ? "No current debt reported. The coverage ratio is undefined." : missingMetricReason(r, "Cash / debt")} />
                   </td>
                   <td
                     className={
@@ -2961,7 +3191,7 @@ function CompanyTable({
                         : "")
                     }
                   >
-                    {money(r.free_cash_flow_usd_m)}
+                    <FinancialValue value={r.free_cash_flow_usd_m} reason={missingMetricReason(r, "Free cash flow")} />
                   </td>
                   <td>
                     <div className="status-stack">
@@ -2998,6 +3228,9 @@ function CompanyTable({
             })}
           </tbody>
         </table>
+      </div>
+      <div className="panel-footnote missing-value-note">
+        <span aria-hidden="true">—</span> Metric unavailable. Hover or focus the dash for details.
       </div>
     </section>
   );
