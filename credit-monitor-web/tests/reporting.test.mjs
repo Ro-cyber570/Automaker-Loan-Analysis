@@ -14,7 +14,11 @@ import {
   liquidityChanges,
   money,
   normalizeRows,
+  quarterReviewChanges,
+  screeningPeriodKey,
+  screeningRuleLabels,
   signals,
+  topDashboardCompanies,
 } from "../lib/financials.ts";
 
 test("reporting route requires a connection or explicitly selected preview", async () => {
@@ -39,7 +43,7 @@ test("reporting route requires a connection or explicitly selected preview", asy
 
 test("screening handles threshold equality and missing comparative quarters", () => {
   const current = { cik: "1", fiscal_year: 2025, fiscal_quarter: 1, cash_usd_m: 80,
-    cash_to_current_debt: null, ocf_quarter_usd_m: -2 };
+    cash_to_current_debt: null, ocf_quarter_usd_m: -2, cash_basis: "cash_and_equivalents", ocf_basis: "ocf_total" };
   const yearAgo = { ...current, fiscal_year: 2024, cash_usd_m: 100 };
   const previous = { ...yearAgo, fiscal_quarter: 4 };
   const rules = { cashDecline: 20, coverage: 1 };
@@ -50,6 +54,73 @@ test("screening handles threshold equality and missing comparative quarters", ()
 test("CSV keeps nulls empty, actual zeros numeric and filing notes quoted", () => {
   assert.equal(csvText([{cash:null, debt:0, note:'a,"b"', value:-1}]),
     '"cash","debt","note","value"\r\n"","0","a,""b""","-1"');
+});
+
+test("custom screening uses the exact issuer and quarter, preserves zero, and honors comparisons", () => {
+  const row = { cik: "0000000001", fiscal_year: 2025, fiscal_quarter: 1,
+    period_end: "2025-03-31", free_cash_flow_usd_m: -20, ocf_quarter_usd_m: -2,
+    ocf_basis: "ocf_total", capex_basis: "capex_ppe" };
+  const rules = {
+    cashDecline: 20, coverage: 1,
+    cashEnabled: false, coverageEnabled: false, ocfEnabled: false,
+    custom: [
+      { id: "fcf", metric: "fcf", operator: "lt", threshold: 0 },
+      { id: "manual", metric: "interest", operator: "lte", threshold: 0 },
+      { id: "strict", metric: "interest", operator: "lt", threshold: 0 },
+    ],
+    metrics: [{ id: "interest", label: "Interest coverage", unit: "×",
+      values: { [screeningPeriodKey(row)]: 0 } }],
+  };
+  const active = signals(row, [], rules);
+  assert.deepEqual(active.map((signal) => signal.kind), ["custom-fcf", "custom-manual"]);
+  assert.match(active[1].detail, /was 0 ×.*user-entered/);
+  assert.deepEqual(signals({ ...row, cik: "0000000002" }, [], rules).map(s => s.kind), ["custom-fcf"]);
+  assert.deepEqual(signals({ ...row, fiscal_quarter: 2, free_cash_flow_usd_m: null }, [], rules), []);
+  assert.deepEqual(screeningRuleLabels(rules), ["Quarterly free cash flow < 0 USD millions", "Interest coverage ≤ 0 ×", "Interest coverage < 0 ×"]);
+});
+
+test("an edited cash-flow streak requires consecutive quarters across fiscal years", () => {
+  const row = { cik: "1", fiscal_year: 2025, fiscal_quarter: 1, ocf_quarter_usd_m: -2, ocf_basis: "ocf_total" };
+  const prior = { ...row, fiscal_year: 2024, fiscal_quarter: 4 };
+  const third = { ...prior, fiscal_quarter: 3 };
+  const rules = { cashDecline: 20, coverage: 1, ocfQuarters: 3 };
+  assert.deepEqual(signals(row, [row, prior], rules), []);
+  assert.equal(signals(row, [row, prior, third], rules)[0].kind, "cashflow");
+  assert.deepEqual(signals(row, [row, third], rules), []);
+  assert.deepEqual(signals(row, [prior, { ...third, ocf_basis: "ocf_continuing_ops" }], rules), []);
+});
+
+test("overview ranks at most eight companies on their latest observation in the selected metric", () => {
+  const latest = Array.from({ length: 10 }, (_, i) => ({
+    cik: String(i), company: `Company ${i}`, period_end: "2025-12-31",
+    cash_usd_m: i, free_cash_flow_usd_m: -i,
+    cash_basis: "cash_and_equivalents", ocf_basis: "ocf_total", capex_basis: "capex_ppe",
+  }));
+  const older = { ...latest[0], period_end: "2025-09-30", cash_usd_m: 100 };
+  const missing = { ...latest[9], cash_usd_m: null };
+  const rows = companies([older, ...latest.slice(0, 9), missing]);
+  const cash = topDashboardCompanies(rows, "cash_usd_m", false);
+  assert.deepEqual(cash.map(({ value }) => value), [8, 7, 6, 5, 4, 3, 2, 1]);
+  const fcf = topDashboardCompanies(rows, "free_cash_flow_usd_m", false);
+  assert.deepEqual(fcf.map(({ row }) => row.cik), ["0", "1", "2", "3", "4", "5", "6", "7"]);
+  assert.equal(topDashboardCompanies([...rows, { ...latest[9], cik: "11", cash_usd_m: 999,
+    cash_basis: "cash_excl_time_deposits" }], "cash_usd_m", false)[0].value, 8);
+});
+
+test("a newly triggered flag requires a comparable prior-quarter result", () => {
+  const prior = { cik: "1", fiscal_year: 2024, fiscal_quarter: 4, cash_to_current_debt: 1.1,
+    cash_basis: "cash_and_equivalents", debt_basis: "consolidated_current_debt", data_status: "complete" };
+  const latest = { ...prior, fiscal_year: 2025, fiscal_quarter: 1, cash_to_current_debt: 0.7,
+    data_status: "review" };
+  const rules = { cashDecline: 20, coverage: 1 };
+  const changed = quarterReviewChanges(latest, [prior], rules);
+  assert.equal(changed.mappingNew, true);
+  assert.equal(changed.signals[0].isNew, true);
+  for (const previous of [{ ...prior, cash_to_current_debt: 0.8 }, { ...prior, cash_to_current_debt: null },
+    { ...prior, cash_basis: "cash_excl_time_deposits" }]) {
+    assert.equal(quarterReviewChanges(latest, [previous], rules).signals[0].isNew, false);
+  }
+  assert.equal(quarterReviewChanges(latest, [], rules).mappingNew, false);
 });
 
 test("watchlist normalization, captive strip, basis change guard, and memo export", () => {

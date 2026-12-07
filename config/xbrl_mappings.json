@@ -1,5 +1,23 @@
 {
-  "version": "sector-v5.1",
+  "version": "sector-v5.2",
+  "industrial_cash_disclosures": {
+    "37996": {
+      "type": "reconciled_split",
+      "document_prefix": "f",
+      "label": "Cash and cash equivalents",
+      "headers": ["Company excluding Ford Credit", "Ford Credit", "Eliminations", "Consolidated"],
+      "unit_usd": 1000000,
+      "source": "Supplemental balance sheet · Company excluding Ford Credit (USD millions)"
+    },
+    "1467858": {
+      "type": "reported_amount",
+      "document_prefix": "gm",
+      "label": "Automotive cash and cash equivalents",
+      "anchor": "Total Automotive available liquidity",
+      "unit_usd": 1000000000,
+      "source": "Automotive liquidity table · Automotive cash and cash equivalents (reported in USD billions)"
+    }
+  },
   "revenue_tags": [
     "Revenues",
     "SalesRevenueNet",

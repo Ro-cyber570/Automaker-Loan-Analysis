@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ScreeningRulesEditor } from "../components/screening-rules-editor";
 import {
   Bar,
   BarChart,
@@ -35,12 +36,14 @@ import {
   ListFilter,
   LoaderCircle,
   Menu,
+  Moon,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Sun,
   TriangleAlert,
   X,
   ZoomIn,
@@ -52,17 +55,25 @@ import {
   buildReviewMemoMarkdown,
   companies,
   csvText,
+  dashboardMetrics,
+  dashboardMetricValue,
+  dashboardMetricBasis,
+  DashboardMetric,
   Dataset,
   effectiveLiquidity,
   industryName,
+  largestMetricBasis,
   liquidityChanges,
   money,
   normalizeRows,
   ratio,
+  quarterReviewChanges,
   Row,
   Rules,
+  screeningRuleLabels,
   shortName,
   signals,
+  topDashboardCompanies,
 } from "../lib/financials";
 const colors = [
   "#2c7e68",
@@ -88,20 +99,21 @@ const colors = [
 ];
 const workflow =
   "https://github.com/Ro-cyber570/Automaker-Loan-Analysis/actions/workflows/load-sectors-to-neon.yml";
-type View = "overview" | "companies" | "quality" | "sources";
-type Metric =
-  | "cash_usd_m"
-  | "current_debt_usd_m"
-  | "cash_to_current_debt"
-  | "ocf_quarter_usd_m"
-  | "free_cash_flow_usd_m";
-const metricLabels: Record<Metric, string> = {
-  cash_usd_m: "Cash & equivalents",
+const reviewMetricLabels: Record<string, string> = {
+  cash_usd_m: "Cash and cash equivalents",
   current_debt_usd_m: "Current debt",
-  cash_to_current_debt: "Cash / current debt",
-  ocf_quarter_usd_m: "Operating cash flow",
-  free_cash_flow_usd_m: "Free cash flow",
+  ocf_ytd_usd_m: "Operating cash flow",
+  capex_ytd_usd_m: "Capital spending",
 };
+const reviewMetricChecks: Record<string, string> = {
+  cash_usd_m: "Check the consolidated balance sheet for cash and cash equivalents and verify how restricted cash and time deposits are presented.",
+  current_debt_usd_m: "Check the debt note for short-term borrowings and maturities due within one year. Reconcile any components to the consolidated balance sheet.",
+  ocf_ytd_usd_m: "Check net cash from operating activities on the consolidated cash flow statement. Match the fiscal year-to-date period and scope.",
+  capex_ytd_usd_m: "Check the investing section for purchases of property, plant and equipment. Verify the fiscal year-to-date period and whether the line combines other investments.",
+};
+type View = "overview" | "companies" | "quality" | "sources";
+type CompanyScope = "top" | "all" | "watchlist";
+const emptyRows: Row[] = [];
 const titles = {
   overview: "Financial overview",
   companies: "Company review",
@@ -117,6 +129,21 @@ const subtitles = {
   sources: "Open the SEC filing behind each company-quarter.",
 };
 export default function Home() {
+  const [darkTheme, setDarkTheme] = useState(false);
+  useEffect(() => {
+    const preference = localStorage.getItem("creditscope-theme");
+    const dark = preference ? preference === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    setDarkTheme(dark);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }, []);
+
+  function toggleTheme() {
+    const theme = darkTheme ? "light" : "dark";
+    setDarkTheme(!darkTheme);
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("creditscope-theme", theme);
+  }
+
   const [data, setData] = useState<Dataset | null>(null),
     [error, setError] = useState(""),
     [loading, setLoading] = useState(true),
@@ -200,18 +227,26 @@ export default function Home() {
       Array<{ cik: string; ticker: string; title: string }>
     >([]),
     [secSearching, setSecSearching] = useState(false);
-  const [metric, setMetric] = useState<Metric>("cash_usd_m"),
-    [showAllChart, setShowAllChart] = useState(true),
+  const [metric, setMetric] = useState<DashboardMetric>("cash_usd_m"),
+    [companyScope, setCompanyScope] = useState<CompanyScope>("top"),
     [yZoom, setYZoom] = useState<number>(1),
     [yPanRatio, setYPanRatio] = useState<number>(0),
     [isPanning, setIsPanning] = useState(false),
     [xRange, setXRange] = useState<[number, number] | null>(null),
     [showTimeBrush, setShowTimeBrush] = useState(false),
-    [focusedSeries, setFocusedSeries] = useState<string | null>(null),
+    [focusedSeriesId, setFocusedSeries] = useState<string | null>(null),
     [railTooltip, setRailTooltip] = useState<{ label: string; top: number } | null>(null),
     [rules, setRules] = useState<Rules>({ cashDecline: 20, coverage: 1 }),
     [sort, setSort] = useState("review"),
     [toast, setToast] = useState("");
+  useEffect(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem("creditscope-screening-rules") ?? "null");
+      if (stored && Number.isFinite(stored.cashDecline) && Number.isFinite(stored.coverage)) setRules(stored);
+    } catch {
+      // Use defaults if browser storage is unavailable or invalid.
+    }
+  }, []);
   const pickerRef = useRef<HTMLDivElement>(null);
   const panDragRef = useRef<{
     startX: number;
@@ -357,11 +392,18 @@ export default function Home() {
       return;
     }
     let cancelled = false;
+    setAuditItems([]);
     setAuditLoading(true);
     fetch(`/api/audit/${encodeURIComponent(focused.accession)}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : { items: [] }))
       .then((payload) => {
-        if (!cancelled) setAuditItems(Array.isArray(payload.items) ? payload.items : []);
+        if (!cancelled) {
+          setAuditItems(Array.isArray(payload.items)
+            ? payload.items.filter((item: AuditItem) =>
+                item.cik === focused.cik && item.period_end === focused.period_end
+              )
+            : []);
+        }
       })
       .catch(() => {
         if (!cancelled) setAuditItems([]);
@@ -504,7 +546,7 @@ export default function Home() {
     }, 6000);
     return () => clearInterval(timer);
   }, [activeJob]);
-  const all = data?.rows || [];
+  const all = data?.rows ?? emptyRows;
   const secSectorMap = useMemo(
     () => Object.fromEntries(secSectors.map((s) => [s.sic, s.title])),
     [secSectors]
@@ -527,25 +569,35 @@ export default function Home() {
     [data]
   );
   const industries = [...new Set(all.map((r) => r.sic))].sort();
-  const activeIds = selected.length ? selected : directory.map((r) => r.cik);
-  const rows = all.filter(
+  const topView = view === "overview" && companyScope === "top";
+  const filteredRows = useMemo(() => all.filter(
     (r) =>
-      activeIds.includes(r.cik) &&
+      (companyScope !== "watchlist" || selected.includes(r.cik)) &&
       r.fiscal_year >= start &&
       r.fiscal_year <= end &&
       (industry === "all" || r.sic === industry)
-  );
-  const latest = companies(rows),
-    alerts = latest.flatMap((row) =>
-      signals(row, all, rules, stripCaptive).map((signal) => ({ ...signal, row }))
-    ),
-    reviewRows = rows.filter((r) => r.data_status === "review");
+  ), [all, companyScope, selected, start, end, industry]);
+  const filteredLatest = useMemo(() => companies(filteredRows), [filteredRows]);
+  const ranking = useMemo(() => topView ? topDashboardCompanies(filteredLatest, metric, stripCaptive) : [],
+    [topView, filteredLatest, metric, stripCaptive]);
+  const latest = useMemo(() => topView ? ranking.map(({ row }) => row) : filteredLatest,
+    [topView, ranking, filteredLatest]);
+  const rows = useMemo(() => {
+    if (!topView) return filteredRows;
+    const rankedIds = new Set(latest.map((row) => row.cik));
+    return filteredRows.filter((row) => rankedIds.has(row.cik));
+  }, [topView, latest, filteredRows]);
+  const alerts = latest.flatMap((row) =>
+    quarterReviewChanges(row, all, rules, stripCaptive).signals.map((signal) => ({ ...signal, row }))
+  ).sort((a, b) => Number(b.isNew) - Number(a.isNew));
+  const reviewRows = rows.filter((r) => r.data_status === "review");
   const percent = rows.length
     ? Math.round(((rows.length - reviewRows.length) / rows.length) * 100)
     : 0;
   const latestDate = latest.map((r) => r.period_end).sort().at(-1);
   const chartData = useMemo(() => {
     const periods = new Map<string, Record<string, unknown>>();
+    const latestBasis = new Map(latest.map((row) => [row.cik, dashboardMetricBasis(row, metric, stripCaptive)]));
     for (let y = start; y <= end; y++) {
       for (let q = 1; q <= 4; q++) {
         const period = y + " Q" + q;
@@ -555,26 +607,19 @@ export default function Home() {
     for (const r of rows) {
       const key = `${r.fiscal_year} Q${r.fiscal_quarter}`,
         point = periods.get(key) || { period: key };
-      const liq = effectiveLiquidity(r, stripCaptive);
-      point[r.cik] =
-        metric === "cash_usd_m"
-          ? liq.cash
-          : metric === "current_debt_usd_m"
-          ? liq.debt
-          : metric === "cash_to_current_debt"
-          ? liq.coverage
-          : r[metric];
+      const basis = dashboardMetricBasis(r, metric, stripCaptive);
+      point[r.cik] = basis && basis === latestBasis.get(r.cik) ? dashboardMetricValue(r, metric, stripCaptive) : null;
       periods.set(key, point);
     }
     return [...periods.values()].sort((a, b) =>
       String(a.period).localeCompare(String(b.period))
     );
-  }, [data, selected, start, end, industry, metric, stripCaptive]);
-  const availableChartCompanies = latest.filter((company) =>
+  }, [rows, latest, start, end, metric, stripCaptive]);
+  const chartCompanies = useMemo(() => latest.filter((company) =>
     chartData.some((point) => typeof point[company.cik] === "number")
-  );
-  const chartCompanies = showAllChart ? availableChartCompanies : availableChartCompanies.slice(0, 8);
-  const missingChartCompanies = latest.length - availableChartCompanies.length;
+  ), [latest, chartData]);
+  const missingChartCompanies = latest.length - chartCompanies.length;
+  const focusedSeries = chartCompanies.some((company) => company.cik === focusedSeriesId) ? focusedSeriesId : null;
   const { yDomain, yTickMax, yTickMin } = useMemo(() => {
     const ciks = focusedSeries
       ? chartCompanies.filter((c) => c.cik === focusedSeries).map((c) => c.cik)
@@ -659,6 +704,8 @@ export default function Home() {
     } catch {}
   };
   const flowData = useMemo(() => {
+    const ocfBasis = largestMetricBasis(rows, "ocf_quarter_usd_m");
+    const capexBasis = largestMetricBasis(rows, "capex_quarter_usd_m");
     const grouped = new Map<string, Row[]>();
     for (const r of rows) {
       const key = `${r.fiscal_year} Q${r.fiscal_quarter}`;
@@ -667,8 +714,8 @@ export default function Home() {
     return [...grouped.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([period, group]) => {
-        const ocfRows = group.filter((r) => r.ocf_quarter_usd_m != null);
-        const capexRows = group.filter((r) => r.capex_quarter_usd_m != null);
+        const ocfRows = group.filter((r) => r.ocf_quarter_usd_m != null && r.ocf_basis === ocfBasis);
+        const capexRows = group.filter((r) => r.capex_quarter_usd_m != null && r.capex_basis === capexBasis);
         return {
           period,
           totalCount: group.length,
@@ -682,7 +729,7 @@ export default function Home() {
             : null,
         };
       });
-  }, [data, selected, start, end, industry]);
+  }, [rows]);
   const table = [...latest].sort((a, b) =>
     sort === "name"
       ? a.company.localeCompare(b.company)
@@ -710,7 +757,8 @@ export default function Home() {
     });
   const loadedCiks = new Set(directory.map((r) => r.cik));
   const unloadedSecMatches = secPickerMatches.filter((m) => !loadedCiks.has(m.cik));
-  const toggle = (id: string) =>
+  const toggle = (id: string) => {
+    setCompanyScope("watchlist");
     setSelected((previous) => {
       const existing = previous,
         next = existing.includes(id)
@@ -718,8 +766,10 @@ export default function Home() {
           : [...existing, id];
       return next;
     });
+  };
   const reset = () => {
-    setSelected([]);
+    setCompanyScope("top");
+    setMetric("cash_usd_m");
     setIndustry("all");
     setStart(years[0] || 2021);
     setEnd(years.at(-1) || 2025);
@@ -783,12 +833,12 @@ export default function Home() {
   const exportMemo = (row: Row, format: "md" | "json") => {
     const content =
       format === "md"
-        ? buildReviewMemoMarkdown(row, all, rules, auditItems)
+        ? buildReviewMemoMarkdown(row, all, rules, auditItems, stripCaptive)
         : JSON.stringify(
             {
               observation: row,
               signals: signals(row, all, rules, stripCaptive),
-              changes: liquidityChanges(row, all),
+              changes: liquidityChanges(row, all, stripCaptive),
               audit_queue: auditItems,
             },
             null,
@@ -1129,6 +1179,16 @@ export default function Home() {
               Public SEC filings
             </span>
             <button
+              type="button"
+              className="icon-button"
+              onClick={toggleTheme}
+              aria-label="Dark theme"
+              aria-pressed={darkTheme}
+              title={darkTheme ? "Switch to light theme" : "Switch to dark theme"}
+            >
+              {darkTheme ? <Sun size={19} /> : <Moon size={19} />}
+            </button>
+            <button
               className="icon-button"
               onClick={() => setInfo(true)}
               aria-label="Workspace information"
@@ -1186,6 +1246,38 @@ export default function Home() {
             </button>
           </div>
           <section className="filter-bar" aria-label="Dataset filters">
+            {view === "overview" && (
+              <>
+                <label className="select-wrap">
+                  <span className="sr-only">Overview company view</span>
+                  <select value={companyScope} onChange={(event) => {
+                    setCompanyScope(event.target.value as CompanyScope);
+                    setFocusedSeries(null);
+                    setYZoom(1);
+                    setYPanRatio(0);
+                  }}>
+                    <option value="top">Top 8 by metric</option>
+                    <option value="all">All companies</option>
+                    <option value="watchlist" disabled={!selected.length}>Watchlist{selected.length ? ` (${selected.length})` : ""}</option>
+                  </select>
+                  <ChevronDown size={14} />
+                </label>
+                <label className="select-wrap">
+                  <span className="sr-only">Financial metric</span>
+                  <select value={metric} onChange={(event) => {
+                    setMetric(event.target.value as DashboardMetric);
+                    setFocusedSeries(null);
+                    setYZoom(1);
+                    setYPanRatio(0);
+                  }}>
+                    {Object.entries(dashboardMetrics).map(([key, label]) => (
+                      <option key={key} value={key}>{label}</option>
+                    ))}
+                  </select>
+                  <ChevronDown size={14} />
+                </label>
+              </>
+            )}
             <div className="company-picker" ref={pickerRef}>
               <button
                 className="company-trigger"
@@ -1194,16 +1286,16 @@ export default function Home() {
               >
                 <Search size={18} />
                 <span>
-                  {selected.length === 1
+                  {companyScope === "watchlist" && selected.length === 1
                     ? shortName(
                         directory.find((r) => r.cik === selected[0])?.company ||
                           "Selected company"
                       )
-                    : selected.length
+                    : companyScope === "watchlist" && selected.length
                     ? `${selected.length} companies selected`
                     : "Search & select companies"}
                 </span>
-                <span className="selection-count">{activeIds.length}</span>
+                <span className="selection-count">{companyScope === "watchlist" ? selected.length : directory.length}</span>
                 <ChevronDown size={16} />
               </button>
               {picker && (
@@ -1220,7 +1312,7 @@ export default function Home() {
                   </div>
                   <div className="picker-meta">
                     {filteredDirectory.length} loaded · SEC universe enabled
-                    <button onClick={() => setSelected([])}>
+                    <button onClick={() => setCompanyScope("all")}>
                       Show all companies
                     </button>
                   </div>
@@ -1401,9 +1493,9 @@ export default function Home() {
                 {activeJob.status !== "completed" ? (
                   <LoaderCircle className="spin" size={16} />
                 ) : activeJob.conclusion === "success" ? (
-                  <CircleCheck size={16} color="#1c5b4a" />
+                  <CircleCheck size={16} color="var(--text-green, #1c5b4a)" />
                 ) : (
-                  <TriangleAlert size={16} color="#9e2a2b" />
+                  <TriangleAlert size={16} color="var(--text-red, #9e2a2b)" />
                 )}
                 <span>
                   <strong>{activeJob.label}</strong> ·{" "}
@@ -1511,10 +1603,11 @@ export default function Home() {
           {!loading && !error && !rows.length && (
             <div className="empty-panel">
               <Building2 size={30} />
-              <h2>No observations match these filters</h2>
+              <h2>{topView && filteredLatest.length ? "No latest values for this metric" : "No observations match these filters"}</h2>
               <p>
-                Try another industry or fiscal-year range. This dataset follows
-                each year’s selected peer group.
+                {topView && filteredLatest.length
+                  ? "Choose another metric, or switch to All companies to see available history."
+                  : "Try another company selection, industry, or fiscal-year range."}
               </p>
               <button className="button button-green" onClick={reset}>
                 Reset filters
@@ -1525,66 +1618,16 @@ export default function Home() {
             <>
               {view === "overview" && (
                 <>
-                  <section className="kpi-grid">
-                    <Kpi
-                      icon={<Building2 size={18} />}
-                      label="Companies in view"
-                      value={String(latest.length)}
-                      footer={`${
-                        new Set(rows.map((r) => r.sic)).size
-                      } industries · selected period`}
-                    ></Kpi>
-                    <Kpi
-                      icon={<Activity size={18} />}
-                      label="Financial review signals"
-                      value={String(alerts.length)}
-                      footer={`${
-                        new Set(alerts.map((a) => a.row.cik)).size
-                      } companies meet your screening rules`}
-                      tone="amber"
-                    ></Kpi>
-                    <Kpi
-                      icon={<FileCheck2 size={18} />}
-                      label="Rows without review flags"
-                      value={`${percent}%`}
-                      footer={`${rows.length - reviewRows.length} of ${
-                        rows.length
-                      } rows cleared mapping review`}
-                    >
-                      <div className="mini-progress">
-                        <div style={{ height: percent + "%" }} />
-                      </div>
-                    </Kpi>
-                    <Kpi
-                      icon={<Clock3 size={18} />}
-                      label="Latest period in view"
-                      value={latestDate || "—"}
-                      footer="Reporting dates may differ by company"
-                      small
-                    >
-                      <div className="calendar-icon">
-                        <span>FY</span>
-                        <strong>{end}</strong>
-                      </div>
-                    </Kpi>
-                  </section>
                   <div className="dashboard-grid">
                     <section className="panel main-chart">
                       <div className="panel-heading">
                         <div>
-                          <h2>Financial position over time</h2>
-                          <p>Compare reported company-quarter values</p>
+                          <h2>{topView ? `Top ${ranking.length} by ${dashboardMetrics[metric].toLowerCase()}` : "Financial position over time"}</h2>
+                          <p>{topView
+                            ? "Ranked by each company’s latest quarter in the selected range."
+                            : "Compare reported company-quarter values"}</p>
                         </div>
                         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          {availableChartCompanies.length > 8 && (
-                            <button
-                              type="button"
-                              className={"toggle-pill " + (showAllChart ? "active" : "")}
-                              onClick={() => setShowAllChart((v) => !v)}
-                            >
-                              {showAllChart ? `All (${availableChartCompanies.length})` : "First 8"}
-                            </button>
-                          )}
                           <div className="zoom-controls" role="group" aria-label="Chart Y-axis zoom">
                             <button
                               type="button"
@@ -1636,26 +1679,6 @@ export default function Home() {
                           >
                             Time zoom
                           </button>
-                          <label className="select-wrap compact">
-                          <span className="sr-only">Chart metric</span>
-                          <select
-                            value={metric}
-                            onChange={(e) => {
-                              setMetric(e.target.value as Metric);
-                              setYZoom(1);
-                              setYPanRatio(0);
-                            }}
-                          >
-                            {Object.entries(metricLabels).map(
-                              ([key, label]) => (
-                                <option key={key} value={key}>
-                                  {label}
-                                </option>
-                              )
-                            )}
-                          </select>
-                          <ChevronDown size={14} />
-                        </label>
                         </div>
                       </div>
                       <div className="chart-unit">
@@ -1699,12 +1722,12 @@ export default function Home() {
                           >
                             <CartesianGrid
                               vertical={false}
-                              stroke="#e9efec"
+                              stroke="var(--chart-grid)"
                               strokeDasharray="3 4"
                             />
                             <XAxis
                               dataKey="period"
-                              tick={{ fontSize: 12, fill: "#7e8986" }}
+                              tick={{ fontSize: 12, fill: "var(--chart-axis)" }}
                               tickLine={false}
                               axisLine={false}
                               minTickGap={55}
@@ -1712,7 +1735,7 @@ export default function Home() {
                             <YAxis
                               domain={yDomain}
                               allowDataOverflow={yZoom > 1}
-                              tick={{ fontSize: 12, fill: "#7e8986" }}
+                              tick={{ fontSize: 12, fill: "var(--chart-axis)" }}
                               tickLine={false}
                               axisLine={false}
                               tickFormatter={(v) => {
@@ -1754,7 +1777,7 @@ export default function Home() {
                                   activeDot={{
                                     r: 5,
                                     strokeWidth: 3,
-                                    stroke: "#fff",
+                                    stroke: "var(--surface, #fff)",
                                   }}
                                   connectNulls={false}
                                 />
@@ -1765,7 +1788,7 @@ export default function Home() {
                                 dataKey="period"
                                 height={24}
                                 stroke="#2c7e68"
-                                fill="#f4f7f4"
+                                fill="var(--surface-muted, #f4f7f4)"
                                 travellerWidth={8}
                                 startIndex={xRange?.[0]}
                                 endIndex={xRange?.[1]}
@@ -1807,17 +1830,20 @@ export default function Home() {
                               <i
                                 style={{ background: colors[i % colors.length] }}
                               />
-                              {shortName(c.company)}
+                              {topView ? `${i + 1}. ` : ""}{shortName(c.company)}
+                              {topView && ` · ${metric === "cash_to_current_debt" ? ratio(dashboardMetricValue(c, metric, stripCaptive)) : money(dashboardMetricValue(c, metric, stripCaptive))}`}
                             </button>
                           );
                         })}
                       </div>
                       <div className="panel-footnote">
-                        Showing {chartCompanies.length} of {availableChartCompanies.length} available company series.
+                        {topView
+                          ? `Showing ${chartCompanies.length} of ${filteredLatest.length} companies in the selected range. Ranking uses the largest group with the same metric definition and scope.`
+                          : `Showing ${chartCompanies.length} of ${latest.length} companies in the selected range.`}
                         {missingChartCompanies > 0 && (
-                          <> {missingChartCompanies} {missingChartCompanies === 1 ? "company has" : "companies have"} no reported values for this metric.</>
+                          <> {missingChartCompanies} {missingChartCompanies === 1 ? "company has" : "companies have"} no comparable values for this metric.</>
                         )}
-                        {" "}Gaps mark missing disclosures or periods outside the loaded history.
+                        {" "}Gaps indicate missing data or a different reporting basis.
                       </div>
                     </section>
                     <section className="panel attention-panel">
@@ -1827,9 +1853,9 @@ export default function Home() {
                             <span className="attention-icon">
                               <Activity size={16} />
                             </span>
-                            <h2>Review queue</h2>
+                            <h2>Financial review signals</h2>
                           </div>
-                          <p>Signals with the reason attached</p>
+                          <p>Financial changes flagged for an analyst to investigate.</p>
                         </div>
                         <button
                           type="button"
@@ -1838,22 +1864,16 @@ export default function Home() {
                           onClick={() => setSettings(true)}
                         >
                           <SlidersHorizontal size={14} />
-                          Edit rules
+                          Edit or add rules
                         </button>
                       </div>
                       <div className="rules-strip" aria-label="Active screening rules">
-                        <span className="rule-chip">
-                          Cash YoY decline &ge; {rules.cashDecline}%
-                        </span>
-                        <span className="rule-chip">
-                          Cash / debt &lt; {rules.coverage.toFixed(2)}×
-                        </span>
-                        <span className="rule-chip">
-                          2 consecutive neg. OCF qtrs
-                        </span>
+                        {screeningRuleLabels(rules).map((label, index) => (
+                          <span className="rule-chip" key={`${label}-${index}`}>{label}</span>
+                        ))}
                       </div>
                       <div className="queue-items">
-                        {alerts.slice(0, 3).map((a) => (
+                        {alerts.map((a) => (
                           <button
                             className="queue-item"
                             key={a.row.cik + a.kind}
@@ -1861,7 +1881,7 @@ export default function Home() {
                           >
                             <div className="queue-item-top">
                               <strong>{shortName(a.row.company)}</strong>
-                              <span className="signal-tag">Review</span>
+                              <span className="signal-tag">{a.isNew ? "New this quarter" : "Review"}</span>
                             </div>
                             <p>{a.title}</p>
                             <small>{a.detail}</small>
@@ -1891,6 +1911,49 @@ export default function Home() {
                       </button>
                     </section>
                   </div>
+                  <section className="kpi-grid">
+                    <Kpi
+                      icon={<Building2 size={18} />}
+                      label="Companies in view"
+                      value={String(latest.length)}
+                      footer={`${
+                        new Set(rows.map((r) => r.sic)).size
+                      } industries · selected period`}
+                    ></Kpi>
+                    <Kpi
+                      icon={<Activity size={18} />}
+                      label="Financial review signals"
+                      value={String(alerts.length)}
+                      footer={`${
+                        new Set(alerts.map((a) => a.row.cik)).size
+                      } companies meet your screening rules`}
+                      tone="amber"
+                    ></Kpi>
+                    <Kpi
+                      icon={<FileCheck2 size={18} />}
+                      label="Rows without review flags"
+                      value={`${percent}%`}
+                      footer={`${rows.length - reviewRows.length} of ${
+                        rows.length
+                      } rows cleared mapping review`}
+                    >
+                      <div className="mini-progress">
+                        <div style={{ height: percent + "%" }} />
+                      </div>
+                    </Kpi>
+                    <Kpi
+                      icon={<Clock3 size={18} />}
+                      label="Latest period in view"
+                      value={latestDate || "—"}
+                      footer="Reporting dates may differ by company"
+                      small
+                    >
+                      <div className="calendar-icon">
+                        <span>FY</span>
+                        <strong>{end}</strong>
+                      </div>
+                    </Kpi>
+                  </section>
                   <CompanyTable
                     table={table}
                     rows={all}
@@ -1918,16 +1981,16 @@ export default function Home() {
                             data={flowData}
                             margin={{ left: -10, right: 14 }}
                           >
-                            <CartesianGrid vertical={false} stroke="#edf0ef" />
+                            <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
                             <XAxis
                               dataKey="period"
-                              tick={{ fontSize: 11, fill: "#7e8986" }}
+                              tick={{ fontSize: 11, fill: "var(--chart-axis)" }}
                               axisLine={false}
                               tickLine={false}
                               minTickGap={50}
                             />
                             <YAxis
-                              tick={{ fontSize: 11, fill: "#7e8986" }}
+                              tick={{ fontSize: 11, fill: "var(--chart-axis)" }}
                               axisLine={false}
                               tickLine={false}
                               tickFormatter={(v) =>
@@ -1939,7 +2002,7 @@ export default function Home() {
                                 <CashFlowTooltip active={active}
                                   point={flowData.find((point) => point.period === label)} />
                               )} />
-                            <ReferenceLine y={0} stroke="#dce3df" />
+                            <ReferenceLine y={0} stroke="var(--chart-zero)" />
                             <Bar
                               dataKey="ocf"
                               fill="#2c7e68"
@@ -1964,8 +2027,7 @@ export default function Home() {
                         </span>
                       </div>
                       <div className="panel-footnote">
-                        Sums reflect available companies per quarter; hover a bar
-                        to see exact reporting coverage.
+                        Each sum uses the most common reporting basis for that metric in this selection. Hover a bar for coverage.
                       </div>
                     </section>
                     <section className="panel quality-card">
@@ -2040,7 +2102,7 @@ export default function Home() {
                       <p>
                         {reviewRows.length} flagged rows ·{" "}
                         {rows.length - reviewRows.length} complete rows ·
-                        Missing values are never treated as zero
+                        Missing values mean CreditScope has no verified value for that metric and period.
                       </p>
                     </div>
                     <span className="quality-pill">Mapping review</span>
@@ -2053,7 +2115,7 @@ export default function Home() {
                           <th>Fiscal period</th>
                           <th>Missing metrics</th>
                           <th>Review explanation</th>
-                          <th>Evidence</th>
+                          <th>Action</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2086,9 +2148,14 @@ export default function Home() {
                                 .map(([, label]) => label)
                                 .join(", ") || "See review note"}
                             </td>
-                            <td className="review-explanation">{r.review}</td>
+                            <td className="review-explanation">
+                              {quarterReviewChanges(r, all, rules, stripCaptive).mappingNew && <strong>New this quarter · </strong>}
+                              {r.review}
+                            </td>
                             <td>
-                              <SourceLink href={r.filing_url} />
+                              <button className="button button-white" onClick={() => setFocused(r)}>
+                                Review data
+                              </button>
                             </td>
                           </tr>
                         ))}
@@ -2187,58 +2254,21 @@ export default function Home() {
         </div>
       )}
       {settings && (
-        <Modal title="Screening rules" close={() => setSettings(false)}>
-          <p>
-            These rules prioritize review. They do not assign credit ratings or
-            determine loan eligibility.
-          </p>
-          <label className="setting-label">
-            Year-over-year cash decline (%)
-            <input
-              type="number"
-              min="1"
-              max="100"
-              value={rules.cashDecline}
-              onChange={(e) =>
-                setRules({
-                  ...rules,
-                  cashDecline: Math.max(
-                    1,
-                    Math.min(100, Number(e.target.value))
-                  ),
-                })
+        <Modal title="Screening rules" close={() => setSettings(false)} wide>
+          <ScreeningRulesEditor
+            rules={rules}
+            rows={all}
+            onSave={(updated) => {
+              setRules(updated);
+              setSettings(false);
+              try {
+                localStorage.setItem("creditscope-screening-rules", JSON.stringify(updated));
+                setToast("Screening rules saved.");
+              } catch {
+                setToast("Rules applied for this session. Browser storage is unavailable.");
               }
-            />
-          </label>
-          <label className="setting-label">
-            Cash / current debt below (×)
-            <input
-              type="number"
-              min="0"
-              max="20"
-              step="0.1"
-              value={rules.coverage}
-              onChange={(e) =>
-                setRules({
-                  ...rules,
-                  coverage: Math.max(0, Math.min(20, Number(e.target.value))),
-                })
-              }
-            />
-          </label>
-          <div className="section-callout">
-            <Activity size={20} />
-            <p>
-              Two consecutive quarters of negative operating cash flow also
-              trigger review. Missing inputs do not trigger financial signals.
-            </p>
-          </div>
-          <button
-            className="button button-green"
-            onClick={() => setSettings(false)}
-          >
-            Apply rules
-          </button>
+            }}
+          />
         </Modal>
       )}
       {info && (
@@ -2380,7 +2410,8 @@ export default function Home() {
       )}
       {focused && (() => {
         const liq = effectiveLiquidity(focused, stripCaptive);
-        const changes = liquidityChanges(focused, all);
+        const changes = liquidityChanges(focused, all, stripCaptive);
+        const reviewChanges = quarterReviewChanges(focused, all, rules, stripCaptive);
         const verified = new Set(
           (focused.api_verified_fields || "")
             .split(",")
@@ -2412,6 +2443,51 @@ export default function Home() {
                   : ""}
               </strong>
             </div>
+            {(focused.data_status === "review" || focused.review) && (
+              <>
+                <h3>Resolve data review</h3>
+                {focused.review && <p>{reviewChanges.mappingNew && <strong>New this quarter · </strong>}{focused.review}</p>}
+                <p>
+                  A missing value can mean the company did not disclose it at the required level,
+                  the filing used a tag we could not verify, or a prior period is needed to calculate it.
+                  Recheck SEC Company Facts to see whether CreditScope can fill the gap.
+                </p>
+                <button
+                  className="button button-green"
+                  type="button"
+                  onClick={() => {
+                    setIngestTab("company");
+                    setChosenCik(focused.cik);
+                    setChosenLabel(focused.company);
+                    setTickerQuery("");
+                    setTickerMatches([]);
+                    setIngestStart(focused.fiscal_year);
+                    setIngestEnd(focused.fiscal_year);
+                    setIngestError("");
+                    setFocused(null);
+                    setIngestOpen(true);
+                  }}
+                >
+                  <RefreshCw size={16} />
+                  Recheck company data
+                </button>
+                {auditLoading && <p>Loading filing evidence…</p>}
+                {auditItems.map((item, index) => (
+                  <details className="audit-candidate" key={`${item.dataset_signature}-${item.field}-${index}`}>
+                    <summary>{reviewMetricLabels[item.field] ?? item.field} filing evidence</summary>
+                    <p>{item.next_step === "verify_component_scope"
+                      ? "Check whether the reported components cover the whole company without overlap and reconcile to the consolidated statement."
+                      : reviewMetricChecks[item.field] ?? "Check the metric definition and reporting period in the filing and its notes."}</p>
+                    {item.candidates.map((candidate, candidateIndex) => (
+                      <div key={candidateIndex} className="mono" style={{ marginTop: 4 }}>
+                        {candidate.label || candidate.tag} ({candidate.tag}, {candidate.scope}) ·{" "}
+                        {candidate.values.length ? `${candidate.values.join(", ")} ${candidate.unit}` : "No matching value"}
+                      </div>
+                    ))}
+                  </details>
+                ))}
+              </>
+            )}
             <div className="detail-grid">
               {[
                 { label: "Cash & equivalents", value: liq.cash },
@@ -2444,6 +2520,9 @@ export default function Home() {
                   {money(focused.industrial_current_debt_usd_m)} · Captive
                   finance current debt{" "}
                   {money(focused.captive_finance_current_debt_usd_m)}
+                  {focused.industrial_cash_source && (
+                    <><br />Industrial cash source: {focused.industrial_cash_source}</>
+                  )}
                 </p>
               </div>
             )}
@@ -2557,40 +2636,21 @@ export default function Home() {
                 ))}
               </tbody>
             </table>
-            <h3>Review signals</h3>
-            {signals(focused, all, rules, stripCaptive).map((a) => (
+            <h3>Financial review signals</h3>
+            {reviewChanges.signals.map((a) => (
               <div className="detail-signal" key={a.kind}>
                 <Activity size={18} />
                 <div>
-                  <strong>{a.title}</strong>
+                  <strong>{a.title}{a.isNew && " · New this quarter"}</strong>
                   <p>{a.detail}</p>
                 </div>
               </div>
             ))}
-            {!signals(focused, all, rules, stripCaptive).length && (
+            {!reviewChanges.signals.length && (
               <p>
-                No configured financial screening rules triggered on this
-                observation.
+                No signal triggered for this quarter. A rule with missing or incomparable inputs may be unevaluated.
               </p>
             )}
-            <h3>Data mapping & audit queue</h3>
-            <p>
-              {focused.review ||
-                "All tracked metrics are mapped for this observation."}
-            </p>
-            {auditLoading && (
-              <p style={{ fontSize: 12 }}>Loading audit queue evidence…</p>
-            )}
-            {auditItems.map((item) => (
-              <div className="audit-candidate" key={item.field}>
-                <strong>{item.field}</strong> · {item.next_step}
-                {item.candidates.slice(0, 4).map((c, idx) => (
-                  <div key={idx} className="mono" style={{ marginTop: 4 }}>
-                    {c.tag} [{c.scope}]: {c.values.join(", ") || "empty"}
-                  </div>
-                ))}
-              </div>
-            ))}
             <h3>Annual peer context</h3>
             <p>
               {focused.revenue_rank != null
@@ -2722,7 +2782,7 @@ export default function Home() {
                     ) : (
                       <>
                         {cikAvailability.has_periodic_filings === false ? (
-                          <TriangleAlert size={18} color="#9e2a2b" />
+                          <TriangleAlert size={18} color="var(--text-red, #9e2a2b)" />
                         ) : (
                           <FileCheck2 size={18} />
                         )}
@@ -2806,7 +2866,7 @@ export default function Home() {
                           </span>
                           <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span className="mono">SIC {s.sic}</span>
-                            {isPicked && <Check size={14} color="#1c5b4a" />}
+                            {isPicked && <Check size={14} color="var(--text-green, #1c5b4a)" />}
                           </span>
                         </button>
                       );
@@ -3076,7 +3136,7 @@ function TrendTooltip({
   active?: boolean;
   point?: Record<string, unknown>;
   companies: Row[];
-  metric: Metric;
+  metric: DashboardMetric;
 }) {
   if (!active || !point) return null;
   const hasMissing = companies.some((company) => typeof point[company.cik] !== "number");
@@ -3232,9 +3292,10 @@ function CompanyTable({
           </thead>
           <tbody>
             {table.map((r) => {
-              const count = signals(r, rows, rules, stripCaptive).length;
+              const reviewChanges = quarterReviewChanges(r, rows, rules, stripCaptive);
+              const rowSignals = reviewChanges.signals;
               const liq = effectiveLiquidity(r, stripCaptive);
-              const changes = liquidityChanges(r, rows);
+              const changes = liquidityChanges(r, rows, stripCaptive);
               return (
                 <tr key={r.cik}>
                   <td>
@@ -3306,21 +3367,21 @@ function CompanyTable({
                   </td>
                   <td>
                     <div className="status-stack">
-                      {count > 0 && (
-                        <span className="status-badge amber">
+                      {rowSignals.map((signal) => (
+                        <button type="button" key={signal.kind} className="status-badge amber" onClick={() => onFocus(r)}>
                           <Activity size={12} />
-                          {count} signal{count > 1 ? "s" : ""}
-                        </span>
-                      )}
+                          {signal.title}{signal.isNew && " · New"}
+                        </button>
+                      ))}
                       {r.data_status === "review" && (
-                        <span className="status-badge neutral">
-                          Mapping review
-                        </span>
+                        <button className="button button-white" onClick={() => onFocus(r)}>
+                          Review data
+                        </button>
                       )}
-                      {!count && r.data_status !== "review" && (
+                      {!rowSignals.length && r.data_status !== "review" && (
                         <span className="status-badge green">
                           <Check size={12} />
-                          No flags
+                          No signals triggered
                         </span>
                       )}
                     </div>

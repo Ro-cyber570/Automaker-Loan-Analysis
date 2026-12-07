@@ -147,6 +147,7 @@ def _company_fact_update_clause_strings(fact_cols):
         "cash_source_tag": "cash_usd_m",
         "cash_basis": "cash_usd_m",
         "industrial_cash_usd_m": "industrial_cash_usd_m",
+        "industrial_cash_source": "industrial_cash_usd_m",
         "current_debt_usd_m": "current_debt_usd_m",
         "debt_source_tags": "current_debt_usd_m",
         "debt_basis": "current_debt_usd_m",
@@ -207,13 +208,14 @@ def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds")
         "cash_source_tag", "debt_source_tags", "ocf_source_tag", "capex_source_tag",
         "capex_source_accession", "capex_source_filing_date", "capex_source_url",
         "cash_basis", "debt_basis", "ocf_basis", "capex_basis",
-        "api_verified_fields", "data_status", "review",
+        "api_verified_fields", "data_status", "review", "industrial_cash_source",
     ]
     all_cols = fact_cols + ["source_mode", "source_run_id"]
     dedup = {}
     version_rows = []
     for row in rows:
         enriched = dict(row)
+        enriched.setdefault("industrial_cash_source", None)
         if enriched.get("capex_ytd_usd_m") is not None:
             enriched.setdefault("capex_source_accession", enriched["accession"])
             enriched.setdefault("capex_source_filing_date", enriched["filing_date"])
@@ -311,7 +313,8 @@ def create_reporting_views(cur):
           q.loaded_at,
           q.capex_source_accession,
           q.capex_source_filing_date,
-          q.capex_source_url
+          q.capex_source_url,
+          q.industrial_cash_source
         FROM public.company_quarterly_facts AS q
         LEFT JOIN public.sector_annual_membership AS m
           ON m.sic = q.sic

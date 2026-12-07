@@ -9,11 +9,53 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import ingest_company
 import sector_financials as data
+
+
+class SupplementalIndustrialCashTests(unittest.TestCase):
+    def test_scoped_cash_requires_both_exact_members_and_consolidated_total(self):
+        tag, version = "CashAndCashEquivalentsAtCarryingValue", "us-gaap/2025"
+        key = f"{tag}|{version}|0"
+        industrial, captive = data.DEBT_PARTITIONS["37996"][0][0]
+        record = {
+            "cik": "37996", "lines": [{"tag": tag, "version": version, "stmt": "BS"}],
+            "facts": {key: ["100"]}, "scoped_facts": {f"{key}|{industrial}": ["70"], f"{key}|{captive}": ["30"]},
+        }
+        self.assertEqual(data.scoped_industrial_cash(record, 100), (70, f"{tag}[{industrial}]"))
+        record["scoped_facts"][f"{key}|{captive}"] = ["31"]
+        self.assertEqual(data.scoped_industrial_cash(record, 100), (None, ""))
+
+    def test_ford_requires_exact_date_reconciliation_and_zero_eliminations(self):
+        html = b"""<table><tr><td>September 30, 2025</td></tr>
+            <tr><td>Assets</td><td>Company excluding Ford Credit</td><td>Ford Credit</td>
+            <td>Eliminations</td><td>Consolidated</td></tr>
+            <tr><td>Cash and cash equivalents</td><td>18,024</td><td>8,764</td>
+            <td>&mdash;</td><td>26,788</td></tr></table>"""
+        record = {"cik": "37996", "period": "20250930", "adsh": "0000037996-25-000186"}
+        with patch.object(data, "fetch", return_value=html) as fetch:
+            actual, source = data.filing_industrial_cash(record, 26_788_000_000, "SEC contact")
+            self.assertEqual(actual, 18_024_000_000)
+            self.assertIn("Supplemental balance sheet", source)
+            self.assertTrue(fetch.call_args.args[0].endswith("/f-20250930.htm"))
+            self.assertEqual(data.filing_industrial_cash(record, 26_789_000_000, "SEC contact"), (None, ""))
+        with patch.object(data, "fetch", return_value=html.replace(b"&mdash;", b"1")):
+            self.assertEqual(data.filing_industrial_cash(record, 26_788_000_000, "SEC contact"), (None, ""))
+
+    def test_gm_uses_the_matched_date_and_preserves_reported_precision(self):
+        html = b"""<table><tr><td>December 31, 2024</td><td>December 31, 2025</td></tr>
+            <tr><td>Automotive cash and cash equivalents</td><td>14.5</td><td>15.1</td></tr>
+            <tr><td>Total Automotive available liquidity</td><td>35.5</td><td>35.7</td></tr></table>"""
+        record = {"cik": "1467858", "period": "20251231", "adsh": "0001467858-26-000013"}
+        with patch.object(data, "fetch", return_value=html):
+            actual, source = data.filing_industrial_cash(record, 20_945_000_000, "SEC contact")
+            self.assertEqual(actual, 15_100_000_000)
+            self.assertIn("reported in USD billions", source)
+            self.assertEqual(data.filing_industrial_cash(record, 10_000_000_000, "SEC contact"), (None, ""))
 
 
 def filing(cik, year, quarter, revenue):

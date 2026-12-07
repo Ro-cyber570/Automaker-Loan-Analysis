@@ -18,6 +18,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from filing_liquidity import industrial_cash
+
 MAPPINGS_PATH = Path(__file__).resolve().parents[1] / "config" / "xbrl_mappings.json"
 
 
@@ -112,6 +114,7 @@ FIELDS = (
     "api_verified_fields",
     "data_status",
     "review",
+    "industrial_cash_source",
 )
 
 
@@ -489,6 +492,47 @@ def filing_url(record):
     return f"https://www.sec.gov/Archives/edgar/data/{int(record['cik'])}/{record['adsh'].replace('-', '')}/{record['adsh']}-index.html"
 
 
+def filing_industrial_cash(record, consolidated_usd, agent):
+    rule = MAPPINGS.get("industrial_cash_disclosures", {}).get(record["cik"].lstrip("0"))
+    if not rule or not agent or consolidated_usd is None:
+        return None, ""
+    base = filing_url(record).rsplit("/", 1)[0]
+    path = f"{base}/{rule['document_prefix']}-{record['period']}.htm"
+    try:
+        html = fetch(path, agent).decode("utf-8", errors="replace")
+    except (HTTPError, URLError, TimeoutError) as exc:
+        note(f"Industrial cash disclosure unavailable for {record['adsh']}: {exc}")
+        return None, ""
+    amount = industrial_cash(html, iso(record["period"]), consolidated_usd, rule)
+    return amount, rule["source"] if amount is not None else ""
+
+
+def scoped_industrial_cash(record, consolidated_usd):
+    """Use exact XBRL cash scopes when both sides reconcile to consolidated cash."""
+    rule = _DEBT_RULES["partitions"].get(record["cik"].lstrip("0"))
+    if not rule or consolidated_usd is None:
+        return None, ""
+    tag = "CashAndCashEquivalentsAtCarryingValue"
+    candidates = set()
+    for line in record["lines"]:
+        version = line["version"]
+        if line["stmt"] != "BS" or line["tag"] != tag or not version.startswith("us-gaap/") or fact(record, tag, version, 0) != consolidated_usd:
+            continue
+        for pair in rule["segment_pairs"]:
+            amounts = {}
+            for member in pair:
+                values = {Decimal(value) for value in record.get("scoped_facts", {}).get(f"{tag}|{version}|0|{member}", [])}
+                if len(values) == 1:
+                    value = next(iter(values))
+                    if value.is_finite() and value >= 0:
+                        amounts[member] = value
+            if len(amounts) == len(pair) and sum(amounts.values()) == consolidated_usd:
+                candidates.update((amounts[member], f"{tag}[{member}]") for member in pair if member in rule["industrial_members"])
+    if candidates and len({amount for amount, _ in candidates}) == 1:
+        return sorted(candidates)[0]
+    return None, ""
+
+
 def _bs_reports(record):
     reports = {}
     for line in record["lines"]:
@@ -688,7 +732,7 @@ def current_debt(record):
     return value, tags, issue
 
 
-def quarterly_rows(records, rankings):
+def quarterly_rows(records, rankings, agent=None):
     filings = {}
     for record in records:
         q = 4 if record["fp"] == "FY" else int(record["fp"][1])
@@ -699,6 +743,7 @@ def quarterly_rows(records, rankings):
         ):
             filings[key] = record
     rows, errors = [], []
+    supplemental_cash = {}
     for selected in rankings:
         prior_ocf, prior_capex = Decimal(0), Decimal(0)
         prior_ocf_tag, prior_ocf_basis = None, None
@@ -717,6 +762,14 @@ def quarterly_rows(records, rankings):
                 continue
             review = []
             cash, cash_tag, cash_basis, ind_cash = resolve_cash_balance(record)
+            industrial_cash_source = cash_tag if ind_cash is not None else ""
+            if ind_cash is None and cash_basis == "cash_and_equivalents":
+                ind_cash, industrial_cash_source = scoped_industrial_cash(record, cash)
+            if ind_cash is None and record["cik"].lstrip("0") in MAPPINGS.get("industrial_cash_disclosures", {}):
+                accession = record["adsh"]
+                if accession not in supplemental_cash:
+                    supplemental_cash[accession] = filing_industrial_cash(record, cash, agent)
+                ind_cash, industrial_cash_source = supplemental_cash[accession]
             ocf, ocf_tag, ocf_basis = choose_with_basis(record, OCF_TAGS, quarter, "CF", OCF_BASIS)
             capex, capex_tag, capex_basis = resolve_capex_ytd(record, quarter)
             debt, debt_tags, debt_basis, ind_debt, cap_debt, issue = resolve_current_debt(record)
@@ -784,6 +837,7 @@ def quarterly_rows(records, rankings):
                 current_debt_usd_m=million(debt),
                 cash_to_current_debt=cash / debt if cash is not None and debt else None,
                 industrial_cash_usd_m=million(ind_cash),
+                industrial_cash_source=industrial_cash_source,
                 industrial_current_debt_usd_m=million(ind_debt),
                 captive_finance_current_debt_usd_m=million(cap_debt),
                 ocf_ytd_usd_m=million(ocf),
@@ -1079,7 +1133,7 @@ def extract(settings, agent, cache, out):
             records.extend(data)
             sources.append(url)
     rankings, candidates = select_rankings(records, settings, industries)
-    rows, errors = quarterly_rows(records, rankings)
+    rows, errors = quarterly_rows(records, rankings, agent)
     errors.extend(crosscheck_api(rows, agent, cache))
     if len(rows) != len(rankings) * 4:
         errors.append(

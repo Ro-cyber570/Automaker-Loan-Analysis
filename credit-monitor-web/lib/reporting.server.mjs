@@ -13,7 +13,7 @@ const reportQuery = `
 `;
 
 const auditQuery = `
-  SELECT dataset_signature, sic, cik, company, accession, period_end,
+  SELECT dataset_signature, sic, cik, company, accession, period_end::text AS period_end,
          field, filing_url, review, next_step, candidates, loaded_at
   FROM public.sector_audit_queue
   WHERE accession = $1

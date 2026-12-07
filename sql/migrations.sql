@@ -2,6 +2,7 @@
 
 ALTER TABLE IF EXISTS public.sector_financials
   ADD COLUMN IF NOT EXISTS industrial_cash_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS industrial_cash_source text,
   ADD COLUMN IF NOT EXISTS industrial_current_debt_usd_m numeric,
   ADD COLUMN IF NOT EXISTS captive_finance_current_debt_usd_m numeric,
   ADD COLUMN IF NOT EXISTS cash_basis text,
@@ -130,6 +131,12 @@ CREATE TABLE IF NOT EXISTS public.company_filing_versions (
 
 CREATE INDEX IF NOT EXISTS idx_company_filing_versions_lookup
   ON public.company_filing_versions (cik, fiscal_year, fiscal_quarter, captured_at DESC);
+
+ALTER TABLE public.company_quarterly_facts
+  ADD COLUMN IF NOT EXISTS industrial_cash_source text;
+
+ALTER TABLE public.company_filing_versions
+  ADD COLUMN IF NOT EXISTS industrial_cash_source text;
 
 CREATE TABLE IF NOT EXISTS public.sector_annual_membership (
   sic text NOT NULL,

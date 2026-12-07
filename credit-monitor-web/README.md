@@ -20,6 +20,9 @@ For an offline dataset preview after dependencies are installed, omit the databa
 
 ## Reading the dashboard
 
+- The overview ranks the eight highest values in the largest available group with the same metric definition and scope. Charts skip historical observations that use a different basis. A financial signal is marked **New this quarter** when the previous quarter had a comparable result and the rule did not trigger then. A mapping review is marked new when the preceding quarter was complete.
+- Industrial cash uses exact reconciled XBRL segment balances where available. Ford's supplemental balance sheet and GM's automotive liquidity table can also supply the value in `sector-v5.2`. GM's amount retains the filing's precision in USD billions. PACCAR's Financial Services maturity schedule reports principal payments, so it does not establish a comparable carrying-value debt split. The dashboard leaves that split unavailable.
+
 - Fiscal-year and industry selection follow the loader's annual peer membership. A company can enter or leave the peer group. Each quarter retains its actual reporting date.
 - The trend chart compares up to eight issuers. Select a company to isolate its series. Gaps indicate missing values or missing periods.
 - Review signals use the latest visible quarter per issuer and look up its comparative quarters in loaded history. The default rules are a cash decline of at least 20% year over year, cash/current debt below 1.0x, and two consecutive quarters of negative operating cash flow. Missing inputs leave the corresponding rule unevaluated.

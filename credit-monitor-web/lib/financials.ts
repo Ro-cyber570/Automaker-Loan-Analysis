@@ -18,6 +18,7 @@ export type Row = {
   current_debt_usd_m: number | null;
   cash_to_current_debt: number | null;
   industrial_cash_usd_m: number | null;
+  industrial_cash_source?: string | null;
   industrial_current_debt_usd_m: number | null;
   captive_finance_current_debt_usd_m: number | null;
   ocf_ytd_usd_m: number | null;
@@ -91,8 +92,57 @@ export type Dataset = {
   loads?: DatasetLoad[];
 };
 
-export type Rules = { cashDecline: number; coverage: number };
+export const screeningMetrics = {
+  cash: { label: "Cash and equivalents", unit: "USD millions" },
+  debt: { label: "Current debt", unit: "USD millions" },
+  coverage: { label: "Cash / current debt", unit: "×" },
+  ocf: { label: "Quarterly operating cash flow", unit: "USD millions" },
+  capex: { label: "Quarterly capital spending", unit: "USD millions" },
+  fcf: { label: "Quarterly free cash flow", unit: "USD millions" },
+} as const;
+
+export const screeningOperators = { lt: "<", lte: "≤", gt: ">", gte: "≥" } as const;
+
+export type CustomMetric = {
+  id: string;
+  label: string;
+  unit: string;
+  values: Record<string, number>;
+};
+export type CustomRule = {
+  id: string;
+  metric: string;
+  operator: keyof typeof screeningOperators;
+  threshold: number;
+};
+export type Rules = {
+  cashDecline: number;
+  coverage: number;
+  cashEnabled?: boolean;
+  coverageEnabled?: boolean;
+  ocfEnabled?: boolean;
+  ocfQuarters?: number;
+  custom?: CustomRule[];
+  metrics?: CustomMetric[];
+};
 export type Signal = { kind: string; title: string; detail: string };
+
+export function screeningPeriodKey(row: Row) {
+  return `${row.cik}/${row.fiscal_year}/${row.fiscal_quarter}/${row.period_end}`;
+}
+
+export function screeningRuleLabels(rules: Rules) {
+  const labels: string[] = [];
+  if (rules.cashEnabled !== false) labels.push(`Year-over-year cash decline ≥ ${rules.cashDecline}%`);
+  if (rules.coverageEnabled !== false) labels.push(`Cash / current debt < ${rules.coverage.toFixed(2)}×`);
+  if (rules.ocfEnabled !== false) labels.push(`${rules.ocfQuarters ?? 2} consecutive quarters of negative operating cash flow`);
+  for (const rule of rules.custom ?? []) {
+    const metric = screeningMetrics[rule.metric as keyof typeof screeningMetrics]
+      ?? rules.metrics?.find((item) => item.id === rule.metric);
+    if (metric) labels.push(`${metric.label} ${screeningOperators[rule.operator]} ${rule.threshold} ${metric.unit}`);
+  }
+  return labels;
+}
 
 const numeric = [
   "fiscal_year",
@@ -213,26 +263,27 @@ export function effectiveLiquidity(r: Row, stripCaptive: boolean) {
   };
 }
 
-export function liquidityChanges(r: Row, rows: Row[]) {
-  const prevYear = r.fiscal_quarter === 1 ? r.fiscal_year - 1 : r.fiscal_year;
-  const prevQ = r.fiscal_quarter === 1 ? 4 : r.fiscal_quarter - 1;
-  const qoqRow = rows.find(
-    (p) => p.cik === r.cik && p.fiscal_year === prevYear && p.fiscal_quarter === prevQ
-  );
-  const yoyRow = rows.find(
-    (p) =>
-      p.cik === r.cik &&
-      p.fiscal_year === r.fiscal_year - 1 &&
-      p.fiscal_quarter === r.fiscal_quarter
-  );
+function quarterIndex(row: Row) {
+  return row.fiscal_year * 4 + row.fiscal_quarter;
+}
+
+function earlierQuarter(row: Row, rows: Row[], offset: number) {
+  return rows.find((previous) => previous.cik === row.cik && quarterIndex(previous) === quarterIndex(row) - offset);
+}
+
+export function liquidityChanges(r: Row, rows: Row[], stripCaptive = false) {
+  const qoqRow = earlierQuarter(r, rows, 1);
+  const yoyRow = earlierQuarter(r, rows, 4);
   const delta = (cur: Row, prev?: Row) => {
-    if (!prev || cur.cash_usd_m == null || prev.cash_usd_m == null || prev.cash_usd_m <= 0) {
+    const cash = effectiveLiquidity(cur, stripCaptive).cash;
+    const previousCash = prev ? effectiveLiquidity(prev, stripCaptive).cash : null;
+    if (!prev || cash == null || previousCash == null || previousCash <= 0) {
       return { pct: null, basisMismatch: false };
     }
-    if (cur.cash_basis && prev.cash_basis && cur.cash_basis !== prev.cash_basis) {
+    if (!comparableMetric(cur, prev, "cash_usd_m", stripCaptive)) {
       return { pct: null, basisMismatch: true };
     }
-    return { pct: (cur.cash_usd_m / prev.cash_usd_m - 1) * 100, basisMismatch: false };
+    return { pct: (cash / previousCash - 1) * 100, basisMismatch: false };
   };
   return {
     qoq: delta(r, qoqRow),
@@ -249,60 +300,181 @@ export function companies(rows: Row[]) {
   return [...map.values()].sort((a, b) => a.company.localeCompare(b.company));
 }
 
+export const dashboardMetrics = {
+  cash_usd_m: "Cash & equivalents",
+  current_debt_usd_m: "Current debt",
+  cash_to_current_debt: "Cash / current debt",
+  ocf_quarter_usd_m: "Operating cash flow",
+  capex_quarter_usd_m: "Capital spending",
+  free_cash_flow_usd_m: "Free cash flow",
+} as const;
+
+export type DashboardMetric = keyof typeof dashboardMetrics;
+const ruleDashboardMetrics: Record<string, DashboardMetric> = {
+  cash: "cash_usd_m", debt: "current_debt_usd_m", coverage: "cash_to_current_debt",
+  ocf: "ocf_quarter_usd_m", capex: "capex_quarter_usd_m", fcf: "free_cash_flow_usd_m",
+};
+
+export function dashboardMetricBasis(row: Row, metric: DashboardMetric, stripCaptive: boolean): string | null {
+  const consolidatedCash = row.cash_basis === "segment_sum_cash" ? "cash_and_equivalents" : row.cash_basis;
+  const consolidatedDebt = ["segment_partition_debt", "balance_sheet_reconciled_debt", "additive_current_debt", "zero_debt_reconciled"].includes(row.debt_basis)
+    ? "consolidated_current_debt" : row.debt_basis;
+  switch (metric) {
+    case "cash_usd_m":
+      return effectiveLiquidity(row, stripCaptive).stripped ? "industrial_cash_and_equivalents" : consolidatedCash || null;
+    case "current_debt_usd_m":
+      return effectiveLiquidity(row, stripCaptive).stripped ? "industrial_current_debt" : consolidatedDebt || null;
+    case "cash_to_current_debt": {
+      const cash = dashboardMetricBasis(row, "cash_usd_m", stripCaptive);
+      const debt = dashboardMetricBasis(row, "current_debt_usd_m", stripCaptive);
+      return cash && debt ? `${cash} / ${debt}` : null;
+    }
+    case "ocf_quarter_usd_m": return row.ocf_basis || null;
+    case "capex_quarter_usd_m": return row.capex_basis || null;
+    case "free_cash_flow_usd_m": return row.ocf_basis && row.capex_basis ? `${row.ocf_basis} / ${row.capex_basis}` : null;
+  }
+}
+
+function comparableMetric(current: Row, previous: Row, metric: DashboardMetric, stripCaptive: boolean) {
+  const basis = dashboardMetricBasis(current, metric, stripCaptive);
+  return basis !== null && basis === dashboardMetricBasis(previous, metric, stripCaptive);
+}
+
+export function dashboardMetricValue(row: Row, metric: DashboardMetric, stripCaptive: boolean) {
+  if (metric === "cash_usd_m" || metric === "current_debt_usd_m" || metric === "cash_to_current_debt") {
+    const liquidity = effectiveLiquidity(row, stripCaptive);
+    if (metric === "cash_usd_m") return liquidity.cash;
+    if (metric === "current_debt_usd_m") return liquidity.debt;
+    return liquidity.coverage;
+  }
+  return row[metric];
+}
+
+export function topDashboardCompanies(latest: Row[], metric: DashboardMetric, stripCaptive: boolean) {
+  const groups = new Map<string, { row: Row; value: number; basis: string }[]>();
+  for (const row of latest) {
+    const value = dashboardMetricValue(row, metric, stripCaptive);
+    const basis = dashboardMetricBasis(row, metric, stripCaptive);
+    if (!basis || value == null || !Number.isFinite(value)) continue;
+    if (stripCaptive && (metric === "cash_usd_m" || metric === "current_debt_usd_m" || metric === "cash_to_current_debt") &&
+        !effectiveLiquidity(row, stripCaptive).stripped) continue;
+    if (!groups.has(basis)) groups.set(basis, []);
+    groups.get(basis)!.push({ row, value, basis });
+  }
+  const largestGroup = [...groups.values()].sort((a, b) => b.length - a.length || a[0].basis.localeCompare(b[0].basis))[0];
+  return (largestGroup ?? [])
+    .sort((a, b) => b.value - a.value || a.row.company.localeCompare(b.row.company) || a.row.cik.localeCompare(b.row.cik))
+    .slice(0, 8);
+}
+
+export function largestMetricBasis(rows: Row[], metric: DashboardMetric) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const basis = dashboardMetricBasis(row, metric, false);
+    if (basis && dashboardMetricValue(row, metric, false) != null) counts.set(basis, (counts.get(basis) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort(([basisA, countA], [basisB, countB]) => countB - countA || basisA.localeCompare(basisB))[0]?.[0] ?? null;
+}
+
 export function signals(r: Row, rows: Row[], rules: Rules, stripCaptive = false): Signal[] {
+  return evaluateSignals(r, rows, rules, stripCaptive).triggered;
+}
+
+function evaluateSignals(r: Row, rows: Row[], rules: Rules, stripCaptive: boolean) {
   const out: Signal[] = [];
-  const lastYear = rows.find(
-    (p) =>
-      p.cik === r.cik &&
-      p.fiscal_year === r.fiscal_year - 1 &&
-      p.fiscal_quarter === r.fiscal_quarter
-  );
-  const basisCompatible =
-    !r.cash_basis || !lastYear?.cash_basis || r.cash_basis === lastYear.cash_basis;
+  const evaluated = new Set<string>();
+  const lastYear = earlierQuarter(r, rows, 4);
   const curLiq = effectiveLiquidity(r, stripCaptive);
   const prevLiq = lastYear ? effectiveLiquidity(lastYear, stripCaptive) : null;
   if (
-    basisCompatible &&
+    rules.cashEnabled !== false &&
+    lastYear && comparableMetric(r, lastYear, "cash_usd_m", stripCaptive) &&
     curLiq.cash != null &&
     prevLiq?.cash != null &&
     prevLiq.cash > 0
   ) {
+    evaluated.add("cash");
     const delta = (curLiq.cash / prevLiq.cash - 1) * 100;
     if (delta <= -rules.cashDecline + 1e-9)
       out.push({
         kind: "cash",
         title: "Cash balance declined",
-        detail: `${Math.abs(delta).toFixed(
-          1
-        )}% below the same fiscal quarter last year.`,
+        detail: `Cash fell from ${money(prevLiq.cash)} to ${money(curLiq.cash)} versus the same quarter last year, a ${Math.abs(delta).toFixed(1)}% drop. The rule triggers at ${rules.cashDecline}% or more.`,
       });
   }
-  if (curLiq.coverage != null && curLiq.coverage < rules.coverage)
-    out.push({
+  if (rules.coverageEnabled !== false && curLiq.coverage != null && dashboardMetricBasis(r, "cash_to_current_debt", stripCaptive)) {
+    evaluated.add("coverage");
+    if (curLiq.coverage < rules.coverage) out.push({
       kind: "coverage",
-      title: "Cash below coverage threshold",
+      title: "Low cash coverage of current debt",
       detail: `Cash / current debt is ${curLiq.coverage.toFixed(
         2
       )}× against your ${rules.coverage.toFixed(2)}× review threshold.`,
     });
-  const year = r.fiscal_quarter === 1 ? r.fiscal_year - 1 : r.fiscal_year,
-    quarter = r.fiscal_quarter === 1 ? 4 : r.fiscal_quarter - 1;
-  const previous = rows.find(
-    (p) => p.cik === r.cik && p.fiscal_year === year && p.fiscal_quarter === quarter
-  );
-  if (
-    r.ocf_quarter_usd_m != null &&
-    r.ocf_quarter_usd_m < 0 &&
-    previous?.ocf_quarter_usd_m != null &&
-    previous.ocf_quarter_usd_m < 0
-  )
-    out.push({
+  }
+  if (rules.ocfEnabled !== false && r.ocf_basis && r.ocf_quarter_usd_m != null) {
+    const count = rules.ocfQuarters ?? 2;
+    const streak = [r];
+    if (r.ocf_quarter_usd_m >= 0) evaluated.add("cashflow");
+    for (let offset = 1; offset < count && !evaluated.has("cashflow"); offset++) {
+      const previous = earlierQuarter(r, rows, offset);
+      if (!previous || previous.ocf_quarter_usd_m == null || !comparableMetric(r, previous, "ocf_quarter_usd_m", stripCaptive)) break;
+      if (previous.ocf_quarter_usd_m >= 0) {
+        evaluated.add("cashflow");
+        break;
+      }
+      streak.push(previous);
+    }
+    if (!evaluated.has("cashflow") && streak.length === count) {
+      evaluated.add("cashflow");
+      out.push({
       kind: "cashflow",
-      title: "Two quarters of negative operating cash flow",
-      detail:
-        "Both the latest and preceding fiscal quarter have negative operating cash flow.",
+      title: count === 2 ? "Two quarters of negative operating cash flow" : `${count} consecutive quarters of negative operating cash flow`,
+      detail: streak.map((p) => `FY ${p.fiscal_year} Q${p.fiscal_quarter}: ${money(p.ocf_quarter_usd_m)}`).join(" · "),
+      });
+    }
+  }
+  const comparisons = {
+    lt: (value: number, limit: number) => value < limit,
+    lte: (value: number, limit: number) => value <= limit,
+    gt: (value: number, limit: number) => value > limit,
+    gte: (value: number, limit: number) => value >= limit,
+  };
+  for (const rule of rules.custom ?? []) {
+    const builtIn = screeningMetrics[rule.metric as keyof typeof screeningMetrics];
+    const manual = rules.metrics?.find((metric) => metric.id === rule.metric);
+    const metric = builtIn ?? manual;
+    const dashboardMetric = ruleDashboardMetrics[rule.metric];
+    const value = builtIn && dashboardMetricBasis(r, dashboardMetric, stripCaptive)
+      ? dashboardMetricValue(r, dashboardMetric, stripCaptive)
+      : manual?.values[screeningPeriodKey(r)];
+    if (!metric || value == null || !Number.isFinite(value) || !comparisons[rule.operator]) continue;
+    evaluated.add(`custom-${rule.id}`);
+    if (!comparisons[rule.operator](value, rule.threshold)) continue;
+    out.push({
+      kind: `custom-${rule.id}`,
+      title: `${metric.label} ${screeningOperators[rule.operator]} ${rule.threshold} ${metric.unit}`,
+      detail: `${metric.label} was ${value} ${metric.unit} in FY ${r.fiscal_year} Q${r.fiscal_quarter}.${manual ? " Source: user-entered value." : ""}`,
     });
-  return out;
+  }
+  return { triggered: out, evaluated };
+}
+
+export function quarterReviewChanges(row: Row, rows: Row[], rules: Rules, stripCaptive = false) {
+  const current = signals(row, rows, rules, stripCaptive);
+  const previous = earlierQuarter(row, rows, 1);
+  const prior = previous ? evaluateSignals(previous, rows, rules, stripCaptive) : null;
+  const metrics: Record<string, DashboardMetric> = { cash: "cash_usd_m", coverage: "cash_to_current_debt", cashflow: "ocf_quarter_usd_m" };
+  for (const rule of rules.custom ?? []) {
+    const metric = ruleDashboardMetrics[rule.metric];
+    if (metric) metrics[`custom-${rule.id}`] = metric;
+  }
+  return {
+    mappingNew: row.data_status === "review" && previous?.data_status === "complete",
+    signals: current.map((signal) => ({ ...signal, isNew: !!(previous && prior?.evaluated.has(signal.kind) &&
+      !prior.triggered.some((item) => item.kind === signal.kind) &&
+      (!metrics[signal.kind] || comparableMetric(row, previous, metrics[signal.kind], stripCaptive))) })),
+  };
 }
 
 export function money(v: number | null | undefined) {
@@ -365,10 +537,11 @@ export function buildReviewMemoMarkdown(
   r: Row,
   rows: Row[],
   rules: Rules,
-  auditItems: AuditItem[] = []
+  auditItems: AuditItem[] = [],
+  stripCaptive = false
 ): string {
-  const activeSignals = signals(r, rows, rules);
-  const changes = liquidityChanges(r, rows);
+  const activeSignals = signals(r, rows, rules, stripCaptive);
+  const changes = liquidityChanges(r, rows, stripCaptive);
   const fmtPct = (x: { pct: number | null; basisMismatch: boolean }) =>
     x.basisMismatch
       ? "Incompatible metric basis"
@@ -394,6 +567,7 @@ export function buildReviewMemoMarkdown(
     `| Metric | Value | Source Tag | Metric Basis |`,
     `| --- | ---: | --- | --- |`,
     `| Cash & equivalents | ${money(r.cash_usd_m)} | \`${r.cash_source_tag || "N/A"}\` | \`${r.cash_basis || "N/A"}\` |`,
+    ...(r.industrial_cash_usd_m == null ? [] : [`| Industrial cash & equivalents | ${money(r.industrial_cash_usd_m)} | ${r.industrial_cash_source || "See original filing"} | Industrial |`]),
     `| Current debt | ${money(r.current_debt_usd_m)} | \`${r.debt_source_tags || "N/A"}\` | \`${r.debt_basis || "N/A"}\` |`,
     `| Cash / current debt | ${ratio(r.cash_to_current_debt)} | derived | — |`,
     `| Operating cash flow (Qtr) | ${money(r.ocf_quarter_usd_m)} | \`${r.ocf_source_tag || "N/A"}\` | \`${r.ocf_basis || "N/A"}\` |`,
@@ -548,7 +722,8 @@ export function buildDashboardReportHtml(params: {
         ${companyRowsHtml}
       </tbody>
     </table>
-    <h2>Screening Signals (Cash decline &ge; ${rules.cashDecline}%, Coverage &lt; ${rules.coverage}x)</h2>
+    <h2>Screening Signals</h2>
+    <p>${screeningRuleLabels(rules).map(escapeHtml).join(" · ") || "No active rules"}</p>
     <ul>
       ${alertsHtml}
     </ul>

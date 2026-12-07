@@ -284,7 +284,7 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
     )
 
 
-def build_company_rows(submissions, companyfacts, start_year, end_year):
+def build_company_rows(submissions, companyfacts, start_year, end_year, agent=None):
     """Build validated quarterly rows and audit queue entries from SEC JSON payloads."""
     cik = str(int(submissions["cik"])).zfill(10)
     company = submissions.get("name") or companyfacts.get("entityName") or f"CIK {cik}"
@@ -329,6 +329,9 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
             )
             review = []
             cash, cash_tag, cash_basis = _resolve_cash_companyfacts(concepts, cik, accn, period_end)
+            industrial_cash, industrial_cash_source = data.filing_industrial_cash(
+                {"cik": cik, "period": period_end.replace("-", ""), "adsh": accn}, cash, agent
+            )
 
             ocf, ocf_tag, ocf_basis, ytd_start = None, "", "", None
             for entry in data.OCF_ENTRIES:
@@ -408,7 +411,8 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
                 "cash_usd_m": million(cash),
                 "current_debt_usd_m": million(debt),
                 "cash_to_current_debt": cash / debt if cash is not None and debt else None,
-                "industrial_cash_usd_m": None,
+                "industrial_cash_usd_m": million(industrial_cash),
+                "industrial_cash_source": industrial_cash_source,
                 "industrial_current_debt_usd_m": None,
                 "captive_finance_current_debt_usd_m": None,
                 "ocf_ytd_usd_m": million(ocf),
@@ -543,7 +547,7 @@ def main():
             f"SEC 10-Q/10-K disclosures for CIK {cik} ({company_name}) begin in {effective_start} "
             f"(requested {args.start_year}); fetching as far back as SEC has disclosed ({effective_start}–{args.end_year})."
         )
-    rows, audit_items = build_company_rows(submissions, companyfacts, effective_start, args.end_year)
+    rows, audit_items = build_company_rows(submissions, companyfacts, effective_start, args.end_year, agent)
     if not rows:
         data.note(
             f"No quarterly 10-Q/10-K US-GAAP observations found for CIK {cik} ({company_name}) in {effective_start}–{args.end_year}. "
