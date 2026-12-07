@@ -68,6 +68,18 @@ const colors = [
   "#df8791",
   "#83966a",
   "#8077bc",
+  "#3b9ab2",
+  "#e07a5f",
+  "#4f772d",
+  "#c97b84",
+  "#5c677d",
+  "#bc6c25",
+  "#2a9d8f",
+  "#7b6d8d",
+  "#8c5e58",
+  "#3d5a80",
+  "#6b705c",
+  "#9a6d38",
 ];
 const workflow =
   "https://github.com/Ro-cyber570/Automaker-Loan-Analysis/actions/workflows/load-sectors-to-neon.yml";
@@ -123,7 +135,12 @@ export default function Home() {
     >([]),
     [chosenCik, setChosenCik] = useState(""),
     [chosenLabel, setChosenLabel] = useState(""),
-    [sectorInput, setSectorInput] = useState("3711,2834,2911"),
+    [selectedSectors, setSelectedSectors] = useState<string[]>(["3711", "2834", "2911"]),
+    [sectorQuery, setSectorQuery] = useState(""),
+    [secSectors, setSecSectors] = useState<
+      Array<{ sic: string; office: string; title: string }>
+    >([]),
+    [secSectorsLoading, setSecSectorsLoading] = useState(false),
     [ingestStart, setIngestStart] = useState(2021),
     [ingestEnd, setIngestEnd] = useState(2025),
     [ingestTopN, setIngestTopN] = useState(5),
@@ -143,6 +160,7 @@ export default function Home() {
     >([]),
     [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<Metric>("cash_usd_m"),
+    [showAllChart, setShowAllChart] = useState(true),
     [rules, setRules] = useState<Rules>({ cashDecline: 20, coverage: 1 }),
     [sort, setSort] = useState("review"),
     [toast, setToast] = useState("");
@@ -169,6 +187,12 @@ export default function Home() {
   }
   useEffect(() => {
     readData();
+    setSecSectorsLoading(true);
+    fetch("/api/sectors", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : { items: [] }))
+      .then((payload) => setSecSectors(Array.isArray(payload.items) ? payload.items : []))
+      .catch(() => setSecSectors([]))
+      .finally(() => setSecSectorsLoading(false));
     try {
       const saved = JSON.parse(
         localStorage.getItem("creditscope-watchlist") || "null"
@@ -277,6 +301,22 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [activeJob]);
   const all = data?.rows || [];
+  const secSectorMap = useMemo(
+    () => Object.fromEntries(secSectors.map((s) => [s.sic, s.title])),
+    [secSectors]
+  );
+  const filteredSecSectors = useMemo(() => {
+    const q = sectorQuery.trim().toLowerCase();
+    if (!q) return secSectors.slice(0, 40);
+    return secSectors
+      .filter(
+        (s) =>
+          s.title.toLowerCase().includes(q) ||
+          s.office.toLowerCase().includes(q) ||
+          s.sic.includes(q)
+      )
+      .slice(0, 40);
+  }, [secSectors, sectorQuery]);
   const directory = useMemo(() => companies(all), [data]);
   const years = useMemo(
     () => [...new Set(all.map((r) => r.fiscal_year))].sort((a, b) => a - b),
@@ -303,7 +343,7 @@ export default function Home() {
       .map((r) => r.period_end)
       .sort()
       .at(-1),
-    chartCompanies = latest.slice(0, 8);
+    chartCompanies = showAllChart ? latest : latest.slice(0, 8);
   const chartData = useMemo(() => {
     const periods = new Map<string, Record<string, unknown>>();
     for (let y = start; y <= end; y++) {
@@ -338,15 +378,22 @@ export default function Home() {
     }
     return [...grouped.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([period, group]) => ({
-        period,
-        ocf: group.every((r) => r.ocf_quarter_usd_m != null)
-          ? group.reduce((n, r) => n + r.ocf_quarter_usd_m!, 0)
-          : null,
-        capex: group.every((r) => r.capex_quarter_usd_m != null)
-          ? group.reduce((n, r) => n + r.capex_quarter_usd_m!, 0)
-          : null,
-      }));
+      .map(([period, group]) => {
+        const ocfRows = group.filter((r) => r.ocf_quarter_usd_m != null);
+        const capexRows = group.filter((r) => r.capex_quarter_usd_m != null);
+        return {
+          period,
+          totalCount: group.length,
+          ocfCount: ocfRows.length,
+          capexCount: capexRows.length,
+          ocf: ocfRows.length
+            ? ocfRows.reduce((n, r) => n + r.ocf_quarter_usd_m!, 0)
+            : null,
+          capex: capexRows.length
+            ? capexRows.reduce((n, r) => n + r.capex_quarter_usd_m!, 0)
+            : null,
+        };
+      });
   }, [data, selected, start, end, industry]);
   const table = [...latest].sort((a, b) =>
     sort === "name"
@@ -361,7 +408,7 @@ export default function Home() {
   const secMatchedCiks = new Set(secPickerMatches.map((m) => m.cik));
   const filteredDirectory = directory.filter(
     (r) =>
-      (r.company + " " + r.cik + " " + industryName(r.sic, r.industry))
+      (r.company + " " + r.cik + " " + industryName(r.sic, r.industry, secSectorMap))
         .toLowerCase()
         .includes(search.toLowerCase()) ||
       (search.trim().length > 0 && secMatchedCiks.has(r.cik))
@@ -435,7 +482,7 @@ export default function Home() {
             isCompany
               ? { cik: chosenCik, start_year: ingestStart, end_year: ingestEnd }
               : {
-                  industries: sectorInput,
+                  industries: selectedSectors.join(","),
                   start_year: ingestStart,
                   end_year: ingestEnd,
                   top_n: ingestTopN,
@@ -445,11 +492,14 @@ export default function Home() {
       );
       const payload = await res.json();
       if (!res.ok) throw Error(payload.error || "Unable to dispatch ingestion.");
+      const sectorSummary = selectedSectors
+        .map((sic) => secSectorMap[sic] || `SIC ${sic}`)
+        .join(", ");
       setActiveJob({
         request_id: payload.request_id,
         label: isCompany
           ? `Company ingest (${chosenLabel || chosenCik})`
-          : `Sector ingest (${sectorInput})`,
+          : `Sector ingest (${sectorSummary})`,
         status: "queued",
         conclusion: null,
         html_url: null,
@@ -706,7 +756,7 @@ export default function Home() {
                         <span>
                           <strong>{shortName(c.company)}</strong>
                           <small>
-                            {industryName(c.sic, c.industry)} · CIK {c.cik}
+                            {industryName(c.sic, c.industry, secSectorMap)} · CIK {c.cik}
                           </small>
                         </span>
                       </button>
@@ -720,7 +770,7 @@ export default function Home() {
                         </div>
                         {unloadedSecMatches.map((m) => (
                           <button
-                            key={"sec-" + m.cik}
+                            key={"sec-" + m.cik + "-" + m.ticker}
                             onClick={() => {
                               setPicker(false);
                               setIngestTab("company");
@@ -768,7 +818,7 @@ export default function Home() {
                 <option value="all">All industries</option>
                 {industries.map((sic) => (
                   <option key={sic} value={sic}>
-                    {industryName(sic, all.find((r) => r.sic === sic)?.industry)}
+                    {industryName(sic, all.find((r) => r.sic === sic)?.industry, secSectorMap)}
                   </option>
                 ))}
               </select>
@@ -973,7 +1023,17 @@ export default function Home() {
                           <h2>Financial position over time</h2>
                           <p>Compare reported company-quarter values</p>
                         </div>
-                        <label className="select-wrap compact">
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          {latest.length > 8 && (
+                            <button
+                              type="button"
+                              className={"toggle-pill " + (showAllChart ? "active" : "")}
+                              onClick={() => setShowAllChart((v) => !v)}
+                            >
+                              {showAllChart ? `All (${latest.length})` : "Top 8"}
+                            </button>
+                          )}
+                          <label className="select-wrap compact">
                           <span className="sr-only">Chart metric</span>
                           <select
                             value={metric}
@@ -991,6 +1051,7 @@ export default function Home() {
                           </select>
                           <ChevronDown size={14} />
                         </label>
+                        </div>
                       </div>
                       <div className="chart-unit">
                         {metric === "cash_to_current_debt"
@@ -1054,7 +1115,7 @@ export default function Home() {
                                 name={c.cik}
                                 stroke={colors[i % colors.length]}
                                 strokeWidth={2.3}
-                                dot={{ r: 1.8, strokeWidth: 0, fill: colors[i % colors.length] }}
+                                dot={{ r: 2.4, strokeWidth: 0, fill: colors[i % colors.length] }}
                                 activeDot={{
                                   r: 5,
                                   strokeWidth: 3,
@@ -1077,9 +1138,9 @@ export default function Home() {
                         ))}
                       </div>
                       <div className="panel-footnote">
-                        {latest.length > 8
-                          ? "Showing the first 8 companies alphabetically. Narrow your selection to compare others."
-                          : "Gaps indicate unavailable values or years outside annual peer group membership."}
+                        {!showAllChart && latest.length > 8
+                          ? `Showing the first 8 of ${latest.length} companies alphabetically. Switch to All (${latest.length}) or narrow your selection.`
+                          : `Showing ${chartCompanies.length} ${chartCompanies.length === 1 ? "company" : "companies"}. Gaps indicate unavailable SEC disclosures or years outside peer membership.`}
                       </div>
                     </section>
                     <section className="panel attention-panel">
@@ -1147,6 +1208,7 @@ export default function Home() {
                     sort={sort}
                     setSort={setSort}
                     stripCaptive={stripCaptive}
+                    secSectorMap={secSectorMap}
                     onFocus={setFocused}
                   />
                   <div className="lower-grid">
@@ -1180,12 +1242,22 @@ export default function Home() {
                               }
                             />
                             <Tooltip
-                              formatter={(v, name) => [
-                                money(Number(v)),
-                                name === "ocf"
-                                  ? "Operating cash flow"
-                                  : "Capital spending",
-                              ]}
+                              formatter={(v, name, item) => {
+                                const payload = item?.payload as
+                                  | { ocfCount?: number; capexCount?: number; totalCount?: number }
+                                  | undefined;
+                                const isOcf = name === "ocf";
+                                const count = isOcf ? payload?.ocfCount : payload?.capexCount;
+                                const total = payload?.totalCount;
+                                const cov =
+                                  count != null && total != null && count < total
+                                    ? ` (${count}/${total} companies)`
+                                    : "";
+                                return [
+                                  money(Number(v)),
+                                  (isOcf ? "Operating cash flow" : "Capital spending") + cov,
+                                ];
+                              }}
                             />
                             <ReferenceLine y={0} stroke="#dce3df" />
                             <Bar
@@ -1212,8 +1284,8 @@ export default function Home() {
                         </span>
                       </div>
                       <div className="panel-footnote">
-                        Totals are omitted when a selected observation lacks
-                        that metric. Annual membership changes affect totals.
+                        Sums reflect available companies per quarter; hover a bar
+                        to see exact reporting coverage.
                       </div>
                     </section>
                     <section className="panel quality-card">
@@ -1275,6 +1347,7 @@ export default function Home() {
                     sort={sort}
                     setSort={setSort}
                     stripCaptive={stripCaptive}
+                    secSectorMap={secSectorMap}
                     onFocus={setFocused}
                   />
                 </>
@@ -1574,7 +1647,7 @@ export default function Home() {
           >
             <div className="detail-period">
               <span>
-                {industryName(focused.sic, focused.industry)} · CIK {focused.cik}
+                {industryName(focused.sic, focused.industry, secSectorMap)} · CIK {focused.cik}
                 {liq.stripped ? " · Industrial-only view" : ""}
               </span>
               <strong>
@@ -1740,13 +1813,15 @@ export default function Home() {
               {focused.revenue_rank != null
                 ? `Revenue rank #${focused.revenue_rank} in ${industryName(
                     focused.sic,
-                    focused.industry
+                    focused.industry,
+                    secSectorMap
                   )} for FY ${focused.ranking_year}. Annual revenue: ${money(
                     focused.annual_revenue_usd_m
                   )}.`
                 : `Watchlist observation (${industryName(
                     focused.sic,
-                    focused.industry
+                    focused.industry,
+                    secSectorMap
                   )}). Annual sector rank not assigned.`}
             </p>
             <div className="drawer-actions">
@@ -1821,7 +1896,7 @@ export default function Home() {
                     {tickerMatches.map((m) => (
                       <button
                         type="button"
-                        key={m.cik}
+                        key={m.cik + "-" + m.ticker}
                         onClick={() => {
                           setChosenCik(m.cik);
                           setChosenLabel(
@@ -1851,15 +1926,89 @@ export default function Home() {
               </>
             ) : (
               <>
+                <div className="ingest-field">
+                  <span>
+                    Selected SEC sectors ({selectedSectors.length}/5)
+                  </span>
+                  {selectedSectors.length > 0 ? (
+                    <div className="sector-chips">
+                      {selectedSectors.map((sic) => (
+                        <button
+                          type="button"
+                          key={sic}
+                          className="sector-chip"
+                          onClick={() =>
+                            setSelectedSectors((prev) =>
+                              prev.filter((s) => s !== sic)
+                            )
+                          }
+                          title={`Remove ${secSectorMap[sic] || sic}`}
+                        >
+                          <span>{secSectorMap[sic] || `Sector ${sic}`}</span>
+                          <X size={12} />
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <small style={{ color: "var(--muted)" }}>
+                      Pick 1 to 5 SEC sectors below.
+                    </small>
+                  )}
+                </div>
                 <label className="ingest-field">
-                  SEC SIC codes (comma-separated, max 5)
+                  Search SEC industries
                   <input
-                    required
-                    placeholder="3711,2834,2911"
-                    value={sectorInput}
-                    onChange={(e) => setSectorInput(e.target.value)}
+                    placeholder="e.g., Semiconductors, Airlines, Software, Petroleum..."
+                    value={sectorQuery}
+                    onChange={(e) => setSectorQuery(e.target.value)}
                   />
                 </label>
+                <div className="ticker-results">
+                  {secSectorsLoading ? (
+                    <div style={{ padding: "10px 12px", fontSize: 12, color: "var(--muted)" }}>
+                      Loading SEC industry directory…
+                    </div>
+                  ) : filteredSecSectors.length > 0 ? (
+                    filteredSecSectors.map((s) => {
+                      const isPicked = selectedSectors.includes(s.sic);
+                      return (
+                        <button
+                          type="button"
+                          key={s.sic}
+                          className={isPicked ? "is-selected" : ""}
+                          onClick={() => {
+                            setIngestError("");
+                            setSelectedSectors((prev) => {
+                              if (prev.includes(s.sic)) {
+                                return prev.filter((x) => x !== s.sic);
+                              }
+                              if (prev.length >= 5) {
+                                setIngestError("Select at most 5 SEC sectors per run.");
+                                return prev;
+                              }
+                              return [...prev, s.sic];
+                            });
+                          }}
+                        >
+                          <span>
+                            <strong>{s.title}</strong>
+                            <small style={{ display: "block", color: "var(--muted)" }}>
+                              {s.office}
+                            </small>
+                          </span>
+                          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span className="mono">SIC {s.sic}</span>
+                            {isPicked && <Check size={14} color="#1c5b4a" />}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div style={{ padding: "10px 12px", fontSize: 12, color: "var(--muted)" }}>
+                      No SEC sectors match &ldquo;{sectorQuery}&rdquo;.
+                    </div>
+                  )}
+                </div>
                 <label className="ingest-field">
                   Companies per industry per year (max 10)
                   <input
@@ -1910,7 +2059,11 @@ export default function Home() {
             <button
               className="button button-green"
               type="submit"
-              disabled={ingestSubmitting || (ingestTab === "company" && !chosenCik)}
+              disabled={
+                ingestSubmitting ||
+                (ingestTab === "company" && !chosenCik) ||
+                (ingestTab === "sector" && selectedSectors.length === 0)
+              }
             >
               {ingestSubmitting ? "Dispatching…" : "Dispatch Python workflow"}
             </button>
@@ -1966,6 +2119,7 @@ function CompanyTable({
   sort,
   setSort,
   stripCaptive,
+  secSectorMap,
   onFocus,
 }: {
   table: Row[];
@@ -1974,6 +2128,7 @@ function CompanyTable({
   sort: string;
   setSort: (s: string) => void;
   stripCaptive: boolean;
+  secSectorMap: Record<string, string>;
   onFocus: (r: Row) => void;
 }) {
   return (
@@ -2026,7 +2181,7 @@ function CompanyTable({
                       <span>
                         <strong>{shortName(r.company)}</strong>
                         <small>
-                          {industryName(r.sic, r.industry)}
+                          {industryName(r.sic, r.industry, secSectorMap)}
                           {liq.stripped ? " · Industrial" : ""}
                         </small>
                       </span>

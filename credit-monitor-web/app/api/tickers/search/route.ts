@@ -102,8 +102,20 @@ export async function GET(request: Request) {
     else if (item.cik.endsWith(q)) score = 20;
     if (score > 0) scored.push({ score, item });
   }
-  scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));
-  const matches = scored.slice(0, 15).map((s) => s.item);
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.item.ticker.length - b.item.ticker.length ||
+      a.item.title.localeCompare(b.item.title)
+  );
+  const seenCiks = new Set<string>();
+  const matches: TickerEntry[] = [];
+  for (const s of scored) {
+    if (seenCiks.has(s.item.cik)) continue;
+    seenCiks.add(s.item.cik);
+    matches.push(s.item);
+    if (matches.length >= 15) break;
+  }
   return Response.json(
     { items: matches, universe: cachedTickers ? "sec" : "snapshot" },
     { headers }

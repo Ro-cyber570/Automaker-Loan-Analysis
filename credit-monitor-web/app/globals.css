@@ -1045,3 +1045,28 @@ th {
   color: #1c5b4a;
   flex-shrink: 0;
 }
+.sector-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.sector-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid #c6dcd0;
+  background: #eff7f2;
+  color: #1c5b4a;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.sector-chip:hover {
+  background: #e1efe7;
+}
+.ticker-results button.is-selected {
+  background: #f2f8f4;
+}

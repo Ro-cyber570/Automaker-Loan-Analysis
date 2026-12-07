@@ -1,5 +1,5 @@
 {
-  "version": "sector-v5",
+  "version": "sector-v5.1",
   "revenue_tags": [
     "Revenues",
     "SalesRevenueNet",
@@ -35,6 +35,10 @@
       "93410": {
         "type": "label_match_tag",
         "tag": "CashAndCashEquivalentsExcludingTimeDeposits",
+        "tags": [
+          "CashAndCashEquivalentsExcludingTimeDeposits",
+          "CashandCashEquivalentsExcludingTimeDepositsatCarryingValue"
+        ],
         "plabel": "cashandcashequivalents",
         "basis": "cash_excl_time_deposits"
       },
@@ -82,8 +86,46 @@
     {
       "tag": "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
       "basis": "capex_ppe_and_intangibles"
+    },
+    {
+      "tag": "CapitalExpendituresAndInvestments",
+      "basis": "capex_and_investments"
     }
   ],
+  "capex_rules": {
+    "cik_overrides": {
+      "1035002": {
+        "type": "scoped_sum_investing_cf_crosscheck",
+        "tag": "PaymentsToAcquirePropertyPlantAndEquipment",
+        "segments": [
+          "ConsolidatedEntities=ConsolidatedEntityExcludingVariableInterestEntitiesVIE;",
+          "ConsolidatedEntities=VariableInterestEntityPrimaryBeneficiaryDiamondGreenDieselHoldingsLLC;",
+          "ConsolidatedEntities=VariableInterestEntityPrimaryBeneficiaryOtherVariableInterestEntities;"
+        ],
+        "investing_total_tag": "NetCashProvidedByUsedInInvestingActivities",
+        "scoped_outflow_tags": [
+          "PaymentsToAcquirePropertyPlantAndEquipment",
+          "PaymentsForCapitalImprovements"
+        ],
+        "outflow_tags": [
+          "PaymentsToAcquireAvailableForSaleSecuritiesDebt",
+          "PaymentsToAcquireInterestInJointVenture",
+          "PaymentsToAcquireBusinessesNetOfCashAcquired"
+        ],
+        "inflow_tags": [
+          "ProceedsFromMaturitiesPrepaymentsAndCallsOfAvailableForSaleSecurities",
+          "ProceedsFromSaleAndMaturityOfAvailableForSaleSecurities",
+          "ProceedsFromSaleOfAvailableForSaleSecuritiesDebt",
+          "ProceedsFromSaleOfPropertyPlantAndEquipment",
+          "ProceedsFromSaleOfProductiveAssets"
+        ],
+        "net_outflow_tags": [
+          "PaymentsForProceedsFromOtherInvestingActivities"
+        ],
+        "basis": "capex_ppe_vie_sum"
+      }
+    }
+  },
   "debt_rules": {
     "total_tags": [
       "DebtCurrent",
@@ -176,7 +218,11 @@
         "other_liability_tags": [
           "AccountsPayableAndAccruedLiabilitiesCurrent",
           "OtherLiabilitiesCurrent"
-        ]
+        ],
+        "optional_other_liability_tags": [
+          "LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent"
+        ],
+        "rounding_tolerance_usd": 0
       },
       "1467858": {
         "segment_pairs": [
@@ -194,7 +240,9 @@
         "other_liability_tags": [
           "AccountsPayableCurrent",
           "AccruedLiabilitiesCurrent"
-        ]
+        ],
+        "optional_other_liability_tags": [],
+        "rounding_tolerance_usd": 1000000
       }
     },
     "balance_checks": {

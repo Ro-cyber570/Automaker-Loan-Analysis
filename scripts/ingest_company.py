@@ -68,17 +68,38 @@ def _instant_fact(concepts, tag, accession, period_end):
     return None
 
 
-def _ytd_fact(concepts, tag, accession, period_end, quarter):
+def _ytd_fact_with_start(concepts, tag, accession, period_end, quarter):
     min_days, max_days = {1: (50, 125), 2: (140, 215), 3: (230, 305), 4: (300, 400)}[quarter]
-    vals = set()
+    matches = set()
     for v in concepts.get(tag, {}).get("units", {}).get("USD", []):
         if v.get("accn") != accession or v.get("end") != period_end or not v.get("start"):
             continue
         days = (date.fromisoformat(period_end) - date.fromisoformat(v["start"])).days
         if min_days <= days <= max_days:
-            vals.add(Decimal(str(v["val"])))
+            matches.add((Decimal(str(v["val"])), v["start"]))
+    if len(matches) == 1:
+        return next(iter(matches))
+    return None, None
+
+
+def _ytd_fact(concepts, tag, accession, period_end, quarter):
+    return _ytd_fact_with_start(concepts, tag, accession, period_end, quarter)[0]
+
+
+def _comparative_ytd_fact(concepts, tag, start_date, end_date):
+    if not start_date or not end_date:
+        return None
+    vals = {
+        Decimal(str(v["val"]))
+        for v in concepts.get(tag, {}).get("units", {}).get("USD", [])
+        if v.get("start") == start_date
+        and v.get("end") == end_date
+        and v.get("form") in ("10-Q", "10-K")
+    }
     if len(vals) == 1:
-        return next(iter(vals))
+        val = next(iter(vals))
+        if val >= 0:
+            return val
     return None
 
 
@@ -89,9 +110,10 @@ def _resolve_cash_companyfacts(concepts, cik, accession, period_end):
             return val, entry["tag"], entry["basis"]
     override = data.CASH_OVERRIDES.get(cik.lstrip("0"))
     if override and override["type"] == "label_match_tag":
-        val = _instant_fact(concepts, override["tag"], accession, period_end)
-        if val is not None:
-            return val, override["tag"], override["basis"]
+        for tag in override.get("tags") or [override["tag"]]:
+            val = _instant_fact(concepts, tag, accession, period_end)
+            if val is not None:
+                return val, tag, override["basis"]
     return None, "", ""
 
 
@@ -107,7 +129,7 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
         return val, sorted(tags)[0], "consolidated_current_debt", ""
     if totals:
         return None, "", "", "conflicting consolidated current debt totals"
-    # Additive fallback against LiabilitiesCurrent using standard non-debt lines
+    # Additive or zero-debt reconciliation against LiabilitiesCurrent using standard non-debt lines
     liab_cur = _instant_fact(concepts, "LiabilitiesCurrent", accession, period_end)
     if liab_cur is not None and liab_cur >= 0:
         debt_parts = {}
@@ -115,15 +137,45 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
             v = _instant_fact(concepts, tag, accession, period_end)
             if v is not None and v >= 0:
                 debt_parts[tag] = v
+        non_debt_tags = data.MAPPINGS["debt_rules"]["non_debt_current_liability_tags"]
+        ambiguous_tags = set(data.MAPPINGS["debt_rules"]["ambiguous_other_liability_tags"])
         if debt_parts:
             non_debt = Decimal(0)
-            for tag in data.MAPPINGS["debt_rules"]["non_debt_current_liability_tags"]:
+            for tag in non_debt_tags:
                 v = _instant_fact(concepts, tag, accession, period_end)
                 if v is not None and v >= 0:
                     non_debt += v
             debt_sum = sum(debt_parts.values())
             if debt_sum + non_debt == liab_cur:
                 return debt_sum, "+".join(sorted(debt_parts)), "additive_current_debt", ""
+        else:
+            strict_non_debt = Decimal(0)
+            found_non_debt = False
+            for tag in non_debt_tags:
+                if tag in ambiguous_tags:
+                    if _instant_fact(concepts, tag, accession, period_end) is not None:
+                        found_non_debt = False
+                        break
+                    continue
+                v = _instant_fact(concepts, tag, accession, period_end)
+                if v is not None and v >= 0:
+                    strict_non_debt += v
+                    found_non_debt = True
+            ltd_total = _instant_fact(concepts, "LongTermDebt", accession, period_end)
+            ltd_noncur = _instant_fact(concepts, "LongTermDebtNoncurrent", accession, period_end)
+            ltd_ok = (ltd_total is None or ltd_noncur is None or ltd_total == ltd_noncur)
+            ap = _instant_fact(concepts, "AccountsPayableCurrent", accession, period_end)
+            accr = _instant_fact(concepts, "AccruedLiabilitiesCurrent", accession, period_end)
+            ap_accr_reconciles = (
+                ap is not None
+                and accr is not None
+                and ltd_total is not None
+                and ltd_noncur is not None
+                and ltd_total == ltd_noncur
+                and ap + accr == liab_cur
+            )
+            if (found_non_debt and ltd_ok and strict_non_debt == liab_cur) or ap_accr_reconciles:
+                return Decimal(0), "none", "zero_debt_reconciled", ""
     return (
         None,
         "",
@@ -188,11 +240,11 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
             review = []
             cash, cash_tag, cash_basis = _resolve_cash_companyfacts(concepts, cik, accn, period_end)
 
-            ocf, ocf_tag, ocf_basis = None, "", ""
+            ocf, ocf_tag, ocf_basis, ytd_start = None, "", "", None
             for entry in data.OCF_ENTRIES:
-                val = _ytd_fact(concepts, entry["tag"], accn, period_end, q)
+                val, start_str = _ytd_fact_with_start(concepts, entry["tag"], accn, period_end, q)
                 if val is not None:
-                    ocf, ocf_tag, ocf_basis = val, entry["tag"], entry["basis"]
+                    ocf, ocf_tag, ocf_basis, ytd_start = val, entry["tag"], entry["basis"], start_str
                     break
 
             capex, capex_tag, capex_basis = None, "", ""
@@ -201,6 +253,12 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
                 if val is not None:
                     capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
                     break
+            if capex is None and ytd_start:
+                for entry in data.CAPEX_ENTRIES:
+                    val = _comparative_ytd_fact(concepts, entry["tag"], ytd_start, period_end)
+                    if val is not None:
+                        capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
+                        break
 
             debt, debt_tags, debt_basis, debt_issue = _resolve_debt_companyfacts(
                 concepts, accn, period_end

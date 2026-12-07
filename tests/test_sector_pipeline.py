@@ -559,6 +559,126 @@ class SectorTests(unittest.TestCase):
         self.assertEqual(rows[1]["free_cash_flow_usd_m"], data.Decimal("21000"))
         self.assertEqual(rows[0]["debt_basis"], "consolidated_current_debt")
 
+    def test_chevron_alt_cash_tag_and_valero_investing_crosscheck(self):
+        # Chevron lowercase 'CashandCashEquivalentsExcludingTimeDepositsatCarryingValue'
+        cvx = filing(93410, 2021, 1, 100)
+        line = next(p for p in cvx["lines"] if p["tag"] == data.CASH_TAGS[0])
+        cvx["facts"].pop(f"{line['tag']}|{line['version']}|0")
+        line.update(tag="CashandCashEquivalentsExcludingTimeDepositsatCarryingValue", version=cvx["adsh"])
+        cvx["facts"][f"{line['tag']}|{line['version']}|0"] = ["7076000000"]
+        self.assertEqual(data.cash_balance(cvx)[0], 7076000000)
+
+        # Valero VIE CapEx partition must reconcile exactly to NetCashProvidedByUsedInInvestingActivities
+        vlo = filing(1035002, 2021, 1, 100)
+        version = "us-gaap/2021"
+        vlo["facts"].pop(f"{data.CAPEX_TAGS[0]}|{version}|1", None)
+        for tag in ("NetCashProvidedByUsedInInvestingActivities", "PaymentsForCapitalImprovements",
+                    "PaymentsToAcquireInterestInJointVenture", "PaymentsForProceedsFromOtherInvestingActivities"):
+            vlo["lines"].append(dict(stmt="CF", tag=tag, version=version, plabel=tag))
+        vlo["facts"][f"NetCashProvidedByUsedInInvestingActivities|{version}|1"] = ["-580000000"]
+        vlo["facts"][f"PaymentsToAcquireInterestInJointVenture|{version}|1"] = ["12000000"]
+        vlo["facts"][f"PaymentsForProceedsFromOtherInvestingActivities|{version}|1"] = ["-2000000"]
+        segs = data.CAPEX_OVERRIDES["1035002"]["segments"]
+        vlo["scoped_facts"] = {
+            f"PaymentsToAcquirePropertyPlantAndEquipment|{version}|1|{segs[0]}": ["160000000"],
+            f"PaymentsToAcquirePropertyPlantAndEquipment|{version}|1|{segs[1]}": ["153000000"],
+            f"PaymentsToAcquirePropertyPlantAndEquipment|{version}|1|{segs[2]}": ["26000000"],
+            f"PaymentsForCapitalImprovements|{version}|1|{segs[0]}": ["230000000"],
+            f"PaymentsForCapitalImprovements|{version}|1|{segs[1]}": ["1000000"],
+        }
+        val, tag, basis = data.resolve_capex_ytd(vlo, 1)
+        self.assertEqual(val, 339000000)
+        self.assertEqual(basis, "capex_ppe_vie_sum")
+        # Mismatch on investing total blocks recovery
+        vlo["facts"][f"NetCashProvidedByUsedInInvestingActivities|{version}|1"] = ["-581000000"]
+        self.assertIsNone(data.resolve_capex_ytd(vlo, 1)[0])
+
+    def test_ford_disposal_group_and_gm_million_rounding(self):
+        ford = filing(37996, 2021, 1, 100)
+        version = "us-gaap/2021"
+        ford["facts"].pop(f"DebtCurrent|{version}|0")
+        pair = data.DEBT_PARTITIONS["37996"][0][1]
+        ford["debt_components"] = {version: {pair[0]: ["1061000000"], pair[1]: ["48410000000"]}}
+        for tag, val in (
+            ("LiabilitiesCurrent", 94249000000),
+            ("AccountsPayableAndAccruedLiabilitiesCurrent", 23492000000),
+            ("OtherLiabilitiesCurrent", 20995000000),
+            ("LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent", 291000000),
+        ):
+            ford["lines"].append(dict(stmt="BS", version=version, tag=tag, plabel=tag))
+            ford["facts"][f"{tag}|{version}|0"] = [str(val)]
+        self.assertEqual(data.current_debt(ford)[0], 49471000000)
+
+        # GM allows +/- $1M rounding ONLY when all lines are multiples of $1,000,000
+        gm = filing(1467858, 2022, 1, 100)
+        gm["facts"].pop(f"DebtCurrent|{version}|0")
+        gm_pair = data.DEBT_PARTITIONS["1467858"][0][0]
+        gm["debt_components"] = {version: {gm_pair[0]: ["737000000"], gm_pair[1]: ["32300000000"]}}
+        for tag, val in (
+            ("LiabilitiesCurrent", 79555000000),
+            ("AccountsPayableCurrent", 25240000000),
+            ("AccruedLiabilitiesCurrent", 21277000000),
+        ):
+            gm["lines"].append(dict(stmt="BS", version=version, tag=tag, plabel=tag))
+            gm["facts"][f"{tag}|{version}|0"] = [str(val)]
+        self.assertEqual(data.current_debt(gm)[0], 33037000000)
+        # $2M discrepancy is still rejected
+        gm["facts"][f"LiabilitiesCurrent|{version}|0"] = ["79556000000"]
+        self.assertIsNone(data.current_debt(gm)[0])
+
+    def test_ingest_company_zero_debt_and_comparative_capex(self):
+        submissions = {
+            "cik": "0001045810",
+            "name": "NVIDIA CORP",
+            "sic": "3674",
+            "sicDescription": "SEMICONDUCTORS & RELATED DEVICES",
+            "filings": {
+                "recent": {
+                    "form": ["10-K"],
+                    "accessionNumber": ["0001045810-22-000036"],
+                    "filingDate": ["2022-03-18"],
+                    "reportDate": ["2022-01-30"],
+                }
+            },
+        }
+        companyfacts = {
+            "cik": 1045810,
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "end": "2022-01-30", "val": 1_990_000_000}]}
+                    },
+                    "LiabilitiesCurrent": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "end": "2022-01-30", "val": 5_562_000_000}]}
+                    },
+                    "AccountsPayableCurrent": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "end": "2022-01-30", "val": 1_999_000_000}]}
+                    },
+                    "AccruedLiabilitiesCurrent": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "end": "2022-01-30", "val": 3_563_000_000}]}
+                    },
+                    "LongTermDebt": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "end": "2022-01-30", "val": 10_947_000_000}]}
+                    },
+                    "LongTermDebtNoncurrent": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "end": "2022-01-30", "val": 10_947_000_000}]}
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "units": {"USD": [{"accn": "0001045810-22-000036", "start": "2021-02-01", "end": "2022-01-30", "val": 9_108_000_000, "fy": 2022}]}
+                    },
+                    "PaymentsToAcquireProductiveAssets": {
+                        "units": {"USD": [{"accn": "0001045810-24-000029", "form": "10-K", "start": "2021-02-01", "end": "2022-01-30", "val": 976_000_000}]}
+                    },
+                }
+            },
+        }
+        rows, audit = ingest_company.build_company_rows(submissions, companyfacts, 2022, 2022)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(audit, [])
+        self.assertEqual(rows[0]["current_debt_usd_m"], data.Decimal("0"))
+        self.assertEqual(rows[0]["debt_basis"], "zero_debt_reconciled")
+        self.assertEqual(rows[0]["capex_ytd_usd_m"], data.Decimal("976"))
+
 
 if __name__ == "__main__":
     unittest.main()

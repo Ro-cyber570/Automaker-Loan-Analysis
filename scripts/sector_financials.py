@@ -53,6 +53,7 @@ OCF_BASIS = {entry["tag"]: entry["basis"] for entry in OCF_ENTRIES}
 CAPEX_ENTRIES = tuple(MAPPINGS["capex_tags"])
 CAPEX_TAGS = tuple(entry["tag"] for entry in CAPEX_ENTRIES)
 CAPEX_BASIS = {entry["tag"]: entry["basis"] for entry in CAPEX_ENTRIES}
+CAPEX_OVERRIDES = MAPPINGS.get("capex_rules", {}).get("cik_overrides", {})
 REVENUE_LABELS = tuple(MAPPINGS["revenue_labels"])
 KEYS = ("sic", "ranking_year", "cik", "fiscal_quarter")
 MONEY = (
@@ -262,16 +263,18 @@ def resolve_cash_balance(record):
     cik = record["cik"].lstrip("0")
     override = CASH_OVERRIDES.get(cik)
     if override and override["type"] == "label_match_tag":
+        allowed_tags = set(override.get("tags") or [override["tag"]])
         candidates = [
             (fact(record, line["tag"], line["version"], 0), line["tag"])
             for line in record["lines"]
             if line["stmt"] == "BS"
-            and line["tag"] == override["tag"]
+            and line["tag"] in allowed_tags
             and normalize(line["plabel"]) == override["plabel"]
         ]
-        values = {value for value, _ in candidates if value is not None}
-        if len(values) == 1:
-            return next(iter(values)), override["tag"], override["basis"], None
+        values = {(value, tag) for value, tag in candidates if value is not None}
+        if len({value for value, _ in values}) == 1 and values:
+            val, matched_tag = sorted(values)[0]
+            return val, matched_tag, override["basis"], None
     if override and override["type"] == "segment_sum_cf_crosscheck":
         pair = tuple(override["segments"])
         seg_tag = override["tag"]
@@ -316,6 +319,94 @@ def resolve_cash_balance(record):
 
 def cash_balance(record):
     return resolve_cash_balance(record)[:2]
+
+
+def resolve_capex_ytd(record, quarter):
+    value, tag, basis = choose_with_basis(record, CAPEX_TAGS, quarter, "CF", CAPEX_BASIS)
+    if value is not None:
+        return value, tag, basis
+    cik = record["cik"].lstrip("0")
+    override = CAPEX_OVERRIDES.get(cik)
+    if override and override["type"] == "scoped_sum_investing_cf_crosscheck":
+        segments = tuple(override["segments"])
+        seg_tag = override["tag"]
+        inv_tag = override["investing_total_tag"]
+        versions = {
+            line["version"]
+            for line in record["lines"]
+            if line["stmt"] == "CF" and line["tag"] == inv_tag
+        }
+        for version in sorted(versions):
+            inv_total = fact(record, inv_tag, version, quarter)
+            if inv_total is None:
+                continue
+            amounts = {}
+            for member in segments:
+                vals = {
+                    Decimal(v)
+                    for v in record.get("scoped_facts", {}).get(
+                        f"{seg_tag}|{version}|{quarter}|{member}", []
+                    )
+                }
+                if len(vals) != 1:
+                    break
+                amounts[member] = next(iter(vals))
+            if len(amounts) != len(segments) or any(
+                not v.is_finite() or v < 0 for v in amounts.values()
+            ):
+                continue
+            capex_sum = sum(amounts.values())
+            cf_tags = {
+                line["tag"]
+                for line in record["lines"]
+                if line["stmt"] == "CF" and line["version"] == version
+            }
+            outflows = Decimal(0)
+            inflows = Decimal(0)
+            failed = False
+            for stag in override.get("scoped_outflow_tags", []):
+                if stag not in cf_tags:
+                    continue
+                if stag == seg_tag:
+                    outflows += capex_sum
+                    continue
+                undim = fact(record, stag, version, quarter)
+                if undim is not None:
+                    outflows += undim
+                    continue
+                for member in segments:
+                    svals = {
+                        Decimal(v)
+                        for v in record.get("scoped_facts", {}).get(
+                            f"{stag}|{version}|{quarter}|{member}", []
+                        )
+                    }
+                    if len(svals) > 1:
+                        failed = True
+                        break
+                    if len(svals) == 1:
+                        outflows += next(iter(svals))
+                if failed:
+                    break
+            if failed:
+                continue
+            for otag in (*override.get("outflow_tags", []), *override.get("net_outflow_tags", [])):
+                if otag in cf_tags:
+                    val = fact(record, otag, version, quarter)
+                    if val is not None:
+                        outflows += val
+            for itag in override.get("inflow_tags", []):
+                if itag in cf_tags:
+                    val = fact(record, itag, version, quarter)
+                    if val is not None:
+                        inflows += val
+            if -outflows + inflows == inv_total:
+                return (
+                    capex_sum,
+                    "+".join(f"{seg_tag}[{m}]" for m in segments),
+                    override["basis"],
+                )
+    return None, "", ""
 
 
 def annual_revenue(record):
@@ -557,12 +648,34 @@ def resolve_current_debt(record):
                            if line["stmt"] == "BS" and line["version"] == version}
                 if not {"DebtCurrent", *tags} <= bs_tags:
                     continue
-                total, first, second = (fact(record, tag, version, 0) for tag in tags)
-                if None not in (total, first, second) and sum(amounts.values()) == total - first - second:
+                base_vals = [fact(record, tag, version, 0) for tag in tags]
+                if None in base_vals or any(v < 0 for v in base_vals):
+                    continue
+                opt_vals = []
+                opt_missing = False
+                for opt_tag in partition_rule.get("optional_other_liability_tags", []):
+                    if opt_tag in bs_tags:
+                        ov = fact(record, opt_tag, version, 0)
+                        if ov is None or ov < 0:
+                            opt_missing = True
+                            break
+                        opt_vals.append(ov)
+                if opt_missing:
+                    continue
+                total = base_vals[0]
+                other_sum = sum(base_vals[1:]) + sum(opt_vals)
+                debt_sum = sum(amounts.values())
+                diff = abs(debt_sum - (total - other_sum))
+                tol = Decimal(str(partition_rule.get("rounding_tolerance_usd", 0)))
+                all_in_millions = all(
+                    v % Decimal(1_000_000) == 0
+                    for v in (*base_vals, *opt_vals, *amounts.values())
+                )
+                if diff == 0 or (tol > 0 and diff <= tol and all_in_millions):
                     evidence = "+".join(f"DebtCurrent[{member}]" for member in pair)
                     ind_debt = next((amounts[m] for m in pair if m in ind_members), None)
                     cap_debt = next((amounts[m] for m in pair if m in cap_members), None)
-                    return sum(amounts.values()), evidence, "segment_partition_debt", ind_debt, cap_debt, ""
+                    return debt_sum, evidence, "segment_partition_debt", ind_debt, cap_debt, ""
     generic = _generic_current_debt_and_zero_check(record)
     if generic is not None:
         amount, tags, basis = generic
@@ -605,7 +718,7 @@ def quarterly_rows(records, rankings):
             review = []
             cash, cash_tag, cash_basis, ind_cash = resolve_cash_balance(record)
             ocf, ocf_tag, ocf_basis = choose_with_basis(record, OCF_TAGS, quarter, "CF", OCF_BASIS)
-            capex, capex_tag, capex_basis = choose_with_basis(record, CAPEX_TAGS, quarter, "CF", CAPEX_BASIS)
+            capex, capex_tag, capex_basis = resolve_capex_ytd(record, quarter)
             debt, debt_tags, debt_basis, ind_debt, cap_debt, issue = resolve_current_debt(record)
             if issue:
                 review.append(issue)

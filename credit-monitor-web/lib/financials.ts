@@ -321,21 +321,21 @@ export function shortName(s: string) {
     );
 }
 
-export function industryName(s: string, rawIndustry?: string) {
+export function industryName(
+  s: string,
+  rawIndustry?: string,
+  sectorMap?: Record<string, string>
+) {
   if (rawIndustry && rawIndustry.trim() && rawIndustry.toUpperCase() !== "UNCLASSIFIED") {
     return rawIndustry
       .toLowerCase()
       .replace(/\b\w+/g, (w) => (w === "and" || w === "of" ? w : w[0].toUpperCase() + w.slice(1)));
   }
-  return (
-    (
-      {
-        "3711": "Motor vehicles",
-        "2834": "Pharmaceuticals",
-        "2911": "Petroleum refining",
-      } as Record<string, string>
-    )[s] || `Industry ${s}`
-  );
+  const padded = String(s || "").padStart(4, "0");
+  if (sectorMap && sectorMap[padded]) {
+    return sectorMap[padded];
+  }
+  return `SEC Sector ${padded}`;
 }
 
 export function csvText(rows: Row[]) {
