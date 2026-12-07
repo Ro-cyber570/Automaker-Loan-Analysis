@@ -321,7 +321,12 @@ export function shortName(s: string) {
     );
 }
 
-export function industryName(s: string) {
+export function industryName(s: string, rawIndustry?: string) {
+  if (rawIndustry && rawIndustry.trim() && rawIndustry.toUpperCase() !== "UNCLASSIFIED") {
+    return rawIndustry
+      .toLowerCase()
+      .replace(/\b\w+/g, (w) => (w === "and" || w === "of" ? w : w[0].toUpperCase() + w.slice(1)));
+  }
   return (
     (
       {
@@ -364,7 +369,7 @@ export function buildReviewMemoMarkdown(
   const lines = [
     `# CreditScope Analyst Review Record — ${r.company}`,
     ``,
-    `- **CIK:** \`${r.cik}\` | **SIC:** \`${r.sic}\` (${industryName(r.sic)})`,
+    `- **CIK:** \`${r.cik}\` | **SIC:** \`${r.sic}\` (${industryName(r.sic, r.industry)})`,
     `- **Period:** FY ${r.fiscal_year} Q${r.fiscal_quarter} (Period End: \`${r.period_end}\`)`,
     `- **Filed:** \`${r.filing_date}\`${r.filing_lag_days != null ? ` (${r.filing_lag_days} days lag)` : ""}`,
     `- **Accession:** \`${r.accession}\``,

@@ -361,7 +361,7 @@ export default function Home() {
   const secMatchedCiks = new Set(secPickerMatches.map((m) => m.cik));
   const filteredDirectory = directory.filter(
     (r) =>
-      (r.company + " " + r.cik + " " + industryName(r.sic))
+      (r.company + " " + r.cik + " " + industryName(r.sic, r.industry))
         .toLowerCase()
         .includes(search.toLowerCase()) ||
       (search.trim().length > 0 && secMatchedCiks.has(r.cik))
@@ -706,7 +706,7 @@ export default function Home() {
                         <span>
                           <strong>{shortName(c.company)}</strong>
                           <small>
-                            {industryName(c.sic)} · CIK {c.cik}
+                            {industryName(c.sic, c.industry)} · CIK {c.cik}
                           </small>
                         </span>
                       </button>
@@ -768,7 +768,7 @@ export default function Home() {
                 <option value="all">All industries</option>
                 {industries.map((sic) => (
                   <option key={sic} value={sic}>
-                    {industryName(sic)}
+                    {industryName(sic, all.find((r) => r.sic === sic)?.industry)}
                   </option>
                 ))}
               </select>
@@ -1574,7 +1574,7 @@ export default function Home() {
           >
             <div className="detail-period">
               <span>
-                {industryName(focused.sic)} · CIK {focused.cik}
+                {industryName(focused.sic, focused.industry)} · CIK {focused.cik}
                 {liq.stripped ? " · Industrial-only view" : ""}
               </span>
               <strong>
@@ -1739,12 +1739,14 @@ export default function Home() {
             <p>
               {focused.revenue_rank != null
                 ? `Revenue rank #${focused.revenue_rank} in ${industryName(
-                    focused.sic
+                    focused.sic,
+                    focused.industry
                   )} for FY ${focused.ranking_year}. Annual revenue: ${money(
                     focused.annual_revenue_usd_m
                   )}.`
                 : `Watchlist observation (${industryName(
-                    focused.sic
+                    focused.sic,
+                    focused.industry
                   )}). Annual sector rank not assigned.`}
             </p>
             <div className="drawer-actions">
@@ -2024,7 +2026,7 @@ function CompanyTable({
                       <span>
                         <strong>{shortName(r.company)}</strong>
                         <small>
-                          {industryName(r.sic)}
+                          {industryName(r.sic, r.industry)}
                           {liq.stripped ? " · Industrial" : ""}
                         </small>
                       </span>
