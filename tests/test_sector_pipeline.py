@@ -174,6 +174,31 @@ class SectorTests(unittest.TestCase):
         self.assertEqual(coverage["available"]["cash_usd_m"], 4)
         self.assertEqual(coverage["available"]["free_cash_flow_usd_m"], 3)
 
+    def test_readback_digest_ignores_sql_result_order_but_detects_changes(self):
+        rows = fixture()[-1]
+        reordered = list(reversed(copy.deepcopy(rows)))
+        self.assertEqual(data.row_digest(rows), data.row_digest(reordered))
+        reordered[0]["cash_usd_m"] += 1
+        self.assertNotEqual(data.row_digest(rows), data.row_digest(reordered))
+
+    def test_ford_partition_requires_both_members_and_reconciliation(self):
+        record = filing(37996, 2024, 4, 100)
+        version = "us-gaap/2021"
+        record["facts"].pop(f"DebtCurrent|{version}|0")
+        pair = data.DEBT_PARTITIONS["37996"][0][0]
+        parts = {pair[0]: ["1756"], pair[1]: ["53193"]}
+        record["debt_components"] = {version: parts}
+        for tag, value in (("LiabilitiesCurrent", 106859),
+                           ("AccountsPayableAndAccruedLiabilitiesCurrent", 24128),
+                           ("OtherLiabilitiesCurrent", 27782)):
+            record["lines"].append(dict(stmt="BS", version=version, tag=tag, plabel=tag))
+            record["facts"][f"{tag}|{version}|0"] = [str(value)]
+        self.assertEqual(data.current_debt(record)[0], 54949)
+        parts[pair[1]] = ["53192"]
+        self.assertIsNone(data.current_debt(record)[0])
+        del parts[pair[1]]
+        self.assertIsNone(data.current_debt(record)[0])
+
     def test_yearly_selection_rotates(self):
         _, _, selected, _, _ = fixture()
         by_year = {

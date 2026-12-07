@@ -17,7 +17,22 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-VERSION = "sector-v2"
+VERSION = "sector-v3"
+
+# Exact, mutually exclusive business scopes from Ford and GM balance sheets.
+# Each partition must also reconcile against the consolidated current liabilities.
+DEBT_PARTITIONS = {
+    "37996": (
+        (("BusinessSegments=CompanyExcludingFordCredit;", "BusinessSegments=FordCredit;"),
+         ("BusinessSegments=CompanyExcludingFordCredit;ConsolidationItems=OperatingSegments;",
+          "BusinessSegments=FordCredit;ConsolidationItems=OperatingSegments;")),
+        ("AccountsPayableAndAccruedLiabilitiesCurrent", "OtherLiabilitiesCurrent"),
+    ),
+    "1467858": (
+        (("BusinessGroup=Automotive;", "BusinessGroup=GmFinancial;"),),
+        ("AccountsPayableCurrent", "AccruedLiabilitiesCurrent"),
+    ),
+}
 REVENUE_TAGS = (
     "Revenues",
     "SalesRevenueNet",
@@ -171,12 +186,21 @@ def read_quarter(path, settings):
             if (
                 record is None
                 or num.get("coreg")
-                or num.get("segments")
                 or num["uom"] != "USD"
                 or num["ddate"] != record["period"]
                 or not num.get("value")
                 or (num["tag"], num["version"]) not in accepted[num["adsh"]]
             ):
+                continue
+            segment = num.get("segments")
+            if segment:
+                partition = DEBT_PARTITIONS.get(record["cik"].lstrip("0"))
+                if (not partition or num["tag"] != "DebtCurrent" or num["qtrs"] != "0"
+                        or not num["version"].startswith("us-gaap/")
+                        or not any(segment in pair for pair in partition[0])):
+                    continue
+                scoped = record.setdefault("debt_components", {}).setdefault(num["version"], {})
+                scoped.setdefault(segment, []).append(num["value"])
                 continue
             value = Decimal(num["value"])
             if not value.is_finite():
@@ -313,6 +337,27 @@ def current_debt(record):
         return value, sorted(tags)[0], ""
     if totals:
         return None, "", "conflicting consolidated current debt totals"
+    partition = DEBT_PARTITIONS.get(record["cik"].lstrip("0"))
+    if partition:
+        for version, scoped in record.get("debt_components", {}).items():
+            for pair in partition[0]:
+                if set(scoped) != set(pair):
+                    continue
+                components = [{Decimal(v) for v in scoped[member]} for member in pair]
+                if any(len(values) != 1 for values in components):
+                    continue
+                amounts = [next(iter(values)) for values in components]
+                if any(not amount.is_finite() or amount < 0 for amount in amounts):
+                    continue
+                tags = ("LiabilitiesCurrent", *partition[1])
+                bs_tags = {line["tag"] for line in record["lines"]
+                           if line["stmt"] == "BS" and line["version"] == version}
+                if not {"DebtCurrent", *tags} <= bs_tags:
+                    continue
+                total, first, second = (fact(record, tag, version, 0) for tag in tags)
+                if None not in (total, first, second) and sum(amounts) == total - first - second:
+                    evidence = "+".join(f"DebtCurrent[{member}]" for member in pair)
+                    return sum(amounts), evidence, ""
     return None, "", "current debt mapping requires review: no verified consolidated total"
 
 
@@ -822,9 +867,10 @@ def row_digest(rows):
             return value.isoformat()
         return str(value) if value is not None else None
 
+    key_positions = [FIELDS.index(k) for k in KEYS]
     records = sorted(
-        [[normalized(r.get(k)) for k in FIELDS] for r in rows],
-        key=lambda x: tuple(str(v) for v in x[:6]),
+        ([normalized(r.get(k)) for k in FIELDS] for r in rows),
+        key=lambda values: tuple(values[i] for i in key_positions),
     )
     return hashlib.sha256(json.dumps(records, separators=(",", ":")).encode()).hexdigest()
 
