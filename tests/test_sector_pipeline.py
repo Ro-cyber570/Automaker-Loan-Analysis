@@ -667,7 +667,7 @@ class SectorTests(unittest.TestCase):
                         "units": {"USD": [{"accn": "0001045810-22-000036", "start": "2021-02-01", "end": "2022-01-30", "val": 9_108_000_000, "fy": 2022}]}
                     },
                     "PaymentsToAcquireProductiveAssets": {
-                        "units": {"USD": [{"accn": "0001045810-24-000029", "form": "10-K", "start": "2021-02-01", "end": "2022-01-30", "val": 976_000_000}]}
+                        "units": {"USD": [{"accn": "0001045810-24-000029", "form": "10-K", "filed": "2024-02-21", "start": "2021-02-01", "end": "2022-01-30", "val": 976_000_000}]}
                     },
                 }
             },
@@ -678,6 +678,73 @@ class SectorTests(unittest.TestCase):
         self.assertEqual(rows[0]["current_debt_usd_m"], data.Decimal("0"))
         self.assertEqual(rows[0]["debt_basis"], "zero_debt_reconciled")
         self.assertEqual(rows[0]["capex_ytd_usd_m"], data.Decimal("976"))
+        # Comparative CapEx retains the actual disclosing filing accession & date
+        self.assertEqual(rows[0]["accession"], "0001045810-22-000036")
+        self.assertEqual(rows[0]["capex_source_accession"], "0001045810-24-000029")
+        self.assertEqual(rows[0]["capex_source_filing_date"], "2024-02-21")
+        self.assertIn("000104581024000029", rows[0]["capex_source_url"])
+        self.assertNotIn("capex_ytd_usd_m", rows[0]["api_verified_fields"])
+
+    def test_ingest_company_archives_explicit_period_and_source_precedence(self):
+        # 1. Archived submissions are read; 10-Q without fp or YTD duration is NOT guessed from calendar month.
+        submissions = {
+            "cik": "0000320193",
+            "name": "APPLE INC",
+            "filings": {
+                "recent": {
+                    "form": ["10-Q"],
+                    "accessionNumber": ["0000320193-25-000001"],
+                    "filingDate": ["2025-01-31"],
+                    "reportDate": ["2024-12-28"],
+                },
+                "archived_payloads": [
+                    {
+                        "form": ["10-Q", "10-Q"],
+                        "accessionNumber": ["0000320193-21-000010", "0000320193-21-000099"],
+                        "filingDate": ["2021-01-28", "2021-05-01"],
+                        "reportDate": ["2020-12-26", "2021-03-27"],
+                    }
+                ],
+            },
+        }
+        companyfacts = {
+            "cik": 320193,
+            "facts": {
+                "dei": {
+                    "DocumentFiscalPeriodFocus": {
+                        "units": {"pure": [{"accn": "0000320193-21-000010", "end": "2020-12-26", "val": "Q1"}]}
+                    },
+                    "DocumentFiscalYearFocus": {
+                        "units": {"pure": [{"accn": "0000320193-21-000010", "end": "2020-12-26", "val": 2021}]}
+                    },
+                },
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                {"accn": "0000320193-21-000010", "end": "2020-12-26", "val": 36_000_000_000},
+                                {"accn": "0000320193-21-000099", "end": "2021-03-27", "val": 38_000_000_000},
+                            ]
+                        }
+                    }
+                },
+            },
+        }
+        rows, _ = ingest_company.build_company_rows(submissions, companyfacts, 2021, 2025)
+        # Only 0000320193-21-000010 (explicit Q1 FY2021 from archived payload) resolves;
+        # 2025-01-31 & 2021-05-01 lack explicit fp/duration and are NOT guessed from calendar month.
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["accession"], "0000320193-21-000010")
+        self.assertEqual((rows[0]["fiscal_year"], rows[0]["fiscal_quarter"]), (2021, 1))
+
+        # 2. Source precedence SQL guards sector_fsds and non-null metrics against overwrite.
+        import load_sector_data
+        clauses_sql = " ".join(load_sector_data._company_fact_update_clause_strings(
+            ["cik", "fiscal_year", "fiscal_quarter", "source_mode", "industrial_current_debt_usd_m", "cash_usd_m"]
+        ))
+        self.assertIn("source_mode = 'sector_fsds'", clauses_sql)
+        self.assertIn("industrial_current_debt_usd_m", clauses_sql)
+        self.assertIn("IS NOT NULL", clauses_sql)
 
     def test_ingest_company_summarizes_new_issuer_without_periodic_filings(self):
         submissions = {

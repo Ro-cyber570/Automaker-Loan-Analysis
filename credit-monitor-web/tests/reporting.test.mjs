@@ -97,10 +97,31 @@ test("watchlist normalization, captive strip, basis change guard, and memo expor
   ]);
   assert.equal(r1.revenue_rank, null);
   assert.equal(r1.filing_lag_days, 30);
-  const stripped = effectiveLiquidity(r1, true);
-  assert.equal(stripped.stripped, true);
-  assert.equal(stripped.debt, 2000);
-  assert.equal(stripped.coverage, 10);
+  // Missing industrial cash must NOT fall back to consolidated cash when stripping captive finance.
+  const strippedPartial = effectiveLiquidity(r1, true);
+  assert.equal(strippedPartial.stripped, true);
+  assert.equal(strippedPartial.cash, null);
+  assert.equal(strippedPartial.debt, 2000);
+  assert.equal(strippedPartial.coverage, null);
+
+  const [withIndCash] = normalizeRows([
+    {
+      ...r1,
+      industrial_cash_usd_m: 15000,
+      capex_source_accession: "0000037996-26-000010",
+      capex_source_filing_date: "2026-02-15",
+      capex_source_url:
+        "https://www.sec.gov/Archives/edgar/data/37996/000003799626000010/0000037996-26-000010-index.html",
+    },
+  ]);
+  const strippedFull = effectiveLiquidity(withIndCash, true);
+  assert.equal(strippedFull.stripped, true);
+  assert.equal(strippedFull.cash, 15000);
+  assert.equal(strippedFull.debt, 2000);
+  assert.equal(strippedFull.coverage, 7.5);
+  const compMemo = buildReviewMemoMarkdown(withIndCash, [withIndCash], { cashDecline: 20, coverage: 1 });
+  assert.match(compMemo, /0000037996-26-000010/);
+  assert.match(compMemo, /2026-02-15/);
 
   const changes = liquidityChanges(r2, [r1, r2]);
   assert.equal(changes.qoq.basisMismatch, true);

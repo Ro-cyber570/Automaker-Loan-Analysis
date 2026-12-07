@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS public.company_quarterly_facts (
   debt_source_tags text,
   ocf_source_tag text,
   capex_source_tag text,
+  capex_source_accession text,
+  capex_source_filing_date date,
+  capex_source_url text,
   cash_basis text,
   debt_basis text,
   ocf_basis text,
@@ -74,8 +77,59 @@ CREATE TABLE IF NOT EXISTS public.company_quarterly_facts (
   PRIMARY KEY (cik, fiscal_year, fiscal_quarter)
 );
 
+ALTER TABLE IF EXISTS public.company_quarterly_facts
+  ADD COLUMN IF NOT EXISTS capex_source_accession text,
+  ADD COLUMN IF NOT EXISTS capex_source_filing_date date,
+  ADD COLUMN IF NOT EXISTS capex_source_url text;
+
 CREATE INDEX IF NOT EXISTS idx_company_quarterly_sic
   ON public.company_quarterly_facts (sic, fiscal_year, fiscal_quarter);
+
+CREATE TABLE IF NOT EXISTS public.company_filing_versions (
+  id bigserial PRIMARY KEY,
+  cik text NOT NULL,
+  company text NOT NULL,
+  sic text NOT NULL,
+  industry text NOT NULL,
+  fiscal_year integer NOT NULL,
+  fiscal_quarter integer NOT NULL CHECK (fiscal_quarter BETWEEN 1 AND 4),
+  period_end date NOT NULL,
+  accession text NOT NULL,
+  filing_date date NOT NULL,
+  filing_url text NOT NULL,
+  cash_usd_m numeric,
+  current_debt_usd_m numeric,
+  cash_to_current_debt numeric,
+  industrial_cash_usd_m numeric,
+  industrial_current_debt_usd_m numeric,
+  captive_finance_current_debt_usd_m numeric,
+  ocf_ytd_usd_m numeric,
+  capex_ytd_usd_m numeric,
+  ocf_quarter_usd_m numeric,
+  capex_quarter_usd_m numeric,
+  free_cash_flow_usd_m numeric,
+  cash_source_tag text,
+  debt_source_tags text,
+  ocf_source_tag text,
+  capex_source_tag text,
+  capex_source_accession text,
+  capex_source_filing_date date,
+  capex_source_url text,
+  cash_basis text,
+  debt_basis text,
+  ocf_basis text,
+  capex_basis text,
+  api_verified_fields text,
+  data_status text NOT NULL,
+  review text,
+  source_mode text NOT NULL,
+  source_run_id bigint,
+  captured_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (cik, fiscal_year, fiscal_quarter, accession, source_mode)
+);
+
+CREATE INDEX IF NOT EXISTS idx_company_filing_versions_lookup
+  ON public.company_filing_versions (cik, fiscal_year, fiscal_quarter, captured_at DESC);
 
 CREATE TABLE IF NOT EXISTS public.sector_annual_membership (
   sic text NOT NULL,

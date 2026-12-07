@@ -135,6 +135,66 @@ def apply_migrations(cur):
         cur.execute(MIGRATIONS_PATH.read_text(encoding="utf8"))
 
 
+def _company_fact_update_clause_strings(fact_cols):
+    skip = {"cik", "fiscal_year", "fiscal_quarter"}
+    preserve_meta = {
+        "company", "sic", "industry", "period_end", "accession", "filing_date",
+        "filing_url", "source_mode", "source_run_id", "api_verified_fields",
+        "data_status", "review",
+    }
+    group_guards = {
+        "cash_usd_m": "cash_usd_m",
+        "cash_source_tag": "cash_usd_m",
+        "cash_basis": "cash_usd_m",
+        "industrial_cash_usd_m": "industrial_cash_usd_m",
+        "current_debt_usd_m": "current_debt_usd_m",
+        "debt_source_tags": "current_debt_usd_m",
+        "debt_basis": "current_debt_usd_m",
+        "industrial_current_debt_usd_m": "industrial_current_debt_usd_m",
+        "captive_finance_current_debt_usd_m": "captive_finance_current_debt_usd_m",
+        "ocf_ytd_usd_m": "ocf_ytd_usd_m",
+        "ocf_quarter_usd_m": "ocf_quarter_usd_m",
+        "ocf_source_tag": "ocf_ytd_usd_m",
+        "ocf_basis": "ocf_ytd_usd_m",
+        "capex_ytd_usd_m": "capex_ytd_usd_m",
+        "capex_quarter_usd_m": "capex_quarter_usd_m",
+        "capex_source_tag": "capex_ytd_usd_m",
+        "capex_basis": "capex_ytd_usd_m",
+        "capex_source_accession": "capex_ytd_usd_m",
+        "capex_source_filing_date": "capex_ytd_usd_m",
+        "capex_source_url": "capex_ytd_usd_m",
+        "cash_to_current_debt": "cash_to_current_debt",
+        "free_cash_flow_usd_m": "free_cash_flow_usd_m",
+    }
+    clauses = []
+    for col in fact_cols:
+        if col in skip:
+            continue
+        if not col.isidentifier():
+            raise ValueError(f"Unexpected column identifier: {col}")
+        if col in group_guards:
+            g = group_guards[col]
+            clauses.append(
+                f"{col} = CASE WHEN EXCLUDED.source_mode = 'sector_fsds' THEN EXCLUDED.{col} "
+                f"WHEN company_quarterly_facts.{g} IS NOT NULL THEN company_quarterly_facts.{col} "
+                f"WHEN EXCLUDED.{g} IS NOT NULL THEN EXCLUDED.{col} "
+                f"ELSE company_quarterly_facts.{col} END"
+            )
+        elif col in preserve_meta or True:
+            clauses.append(
+                f"{col} = CASE WHEN EXCLUDED.source_mode = 'sector_fsds' THEN EXCLUDED.{col} "
+                f"WHEN company_quarterly_facts.source_mode = 'sector_fsds' THEN company_quarterly_facts.{col} "
+                f"ELSE EXCLUDED.{col} END"
+            )
+    return clauses
+
+
+def _company_fact_update_clauses(fact_cols):
+    from psycopg import sql
+
+    return [sql.SQL(stmt) for stmt in _company_fact_update_clause_strings(fact_cols)]
+
+
 def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds"):
     from psycopg import sql
 
@@ -145,21 +205,47 @@ def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds")
         "industrial_cash_usd_m", "industrial_current_debt_usd_m", "captive_finance_current_debt_usd_m",
         "ocf_ytd_usd_m", "capex_ytd_usd_m", "ocf_quarter_usd_m", "capex_quarter_usd_m", "free_cash_flow_usd_m",
         "cash_source_tag", "debt_source_tags", "ocf_source_tag", "capex_source_tag",
+        "capex_source_accession", "capex_source_filing_date", "capex_source_url",
         "cash_basis", "debt_basis", "ocf_basis", "capex_basis",
         "api_verified_fields", "data_status", "review",
     ]
     all_cols = fact_cols + ["source_mode", "source_run_id"]
     dedup = {}
+    version_rows = []
     for row in rows:
-        dedup[(row["cik"], row["fiscal_year"], row["fiscal_quarter"])] = tuple(
-            row[c] for c in fact_cols
-        ) + (source_mode, run_id)
-    pk = {"cik", "fiscal_year", "fiscal_quarter"}
-    updates = sql.SQL(", ").join(
+        enriched = dict(row)
+        if enriched.get("capex_ytd_usd_m") is not None:
+            enriched.setdefault("capex_source_accession", enriched["accession"])
+            enriched.setdefault("capex_source_filing_date", enriched["filing_date"])
+            enriched.setdefault("capex_source_url", enriched["filing_url"])
+        else:
+            enriched.setdefault("capex_source_accession", None)
+            enriched.setdefault("capex_source_filing_date", None)
+            enriched.setdefault("capex_source_url", None)
+        tuple_val = tuple(enriched[c] for c in fact_cols) + (source_mode, run_id)
+        dedup[(row["cik"], row["fiscal_year"], row["fiscal_quarter"])] = tuple_val
+        version_rows.append(tuple_val)
+
+    # 1. Retain append-only version history by (cik, fiscal_year, fiscal_quarter, accession, source_mode).
+    version_pk = {"cik", "fiscal_year", "fiscal_quarter", "accession", "source_mode"}
+    version_updates = sql.SQL(", ").join(
         sql.SQL("{}=EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c))
         for c in all_cols
-        if c not in pk
+        if c not in version_pk
     )
+    version_stmt = sql.SQL(
+        "INSERT INTO public.company_filing_versions ({}) VALUES ({}) "
+        "ON CONFLICT (cik, fiscal_year, fiscal_quarter, accession, source_mode) "
+        "DO UPDATE SET {}, captured_at=now()"
+    ).format(
+        sql.SQL(", ").join(map(sql.Identifier, all_cols)),
+        sql.SQL(", ").join(sql.Placeholder() for _ in all_cols),
+        version_updates,
+    )
+    cur.executemany(version_stmt, version_rows)
+
+    # 2. Upsert active quarterly facts enforcing source precedence (sector_fsds > company_ingest).
+    updates = sql.SQL(", ").join(_company_fact_update_clauses(all_cols))
     stmt = sql.SQL(
         "INSERT INTO public.company_quarterly_facts ({}) VALUES ({}) "
         "ON CONFLICT (cik, fiscal_year, fiscal_quarter) DO UPDATE SET {}, loaded_at=now()"
@@ -222,7 +308,10 @@ def create_reporting_views(cur):
           q.source_mode,
           (m.cik IS NOT NULL) AS is_selected,
           q.source_run_id,
-          q.loaded_at
+          q.loaded_at,
+          q.capex_source_accession,
+          q.capex_source_filing_date,
+          q.capex_source_url
         FROM public.company_quarterly_facts AS q
         LEFT JOIN public.sector_annual_membership AS m
           ON m.sic = q.sic

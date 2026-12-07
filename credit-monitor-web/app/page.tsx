@@ -2204,7 +2204,7 @@ export default function Home() {
                 <Layers3 size={18} />
                 <p>
                   <strong>Captive-finance split:</strong> Industrial cash{" "}
-                  {money(focused.industrial_cash_usd_m ?? focused.cash_usd_m)} ·
+                  {money(focused.industrial_cash_usd_m)} ·
                   Industrial current debt{" "}
                   {money(focused.industrial_current_debt_usd_m)} · Captive
                   finance current debt{" "}
@@ -2241,6 +2241,30 @@ export default function Home() {
               </span>
             </p>
             <h3>XBRL Tag & Basis Provenance</h3>
+            {focused.capex_source_accession &&
+              focused.capex_source_accession !== focused.accession && (
+                <div className="section-callout" style={{ marginBottom: 10 }}>
+                  <FileText size={16} />
+                  <p>
+                    <strong>Comparative CapEx disclosure:</strong> Capital
+                    spending YTD was recovered from comparative filing{" "}
+                    <code>{focused.capex_source_accession}</code>
+                    {focused.capex_source_filing_date
+                      ? ` (filed ${focused.capex_source_filing_date})`
+                      : ""}
+                    .{" "}
+                    {focused.capex_source_url && (
+                      <a
+                        href={focused.capex_source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Open disclosing filing
+                      </a>
+                    )}
+                  </p>
+                </div>
+              )}
             <table className="provenance-table">
               <thead>
                 <tr>

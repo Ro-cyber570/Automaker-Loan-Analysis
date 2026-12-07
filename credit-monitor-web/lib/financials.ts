@@ -29,6 +29,9 @@ export type Row = {
   debt_source_tags: string;
   ocf_source_tag: string;
   capex_source_tag: string;
+  capex_source_accession?: string | null;
+  capex_source_filing_date?: string | null;
+  capex_source_url?: string | null;
   cash_basis: string;
   debt_basis: string;
   ocf_basis: string;
@@ -143,8 +146,11 @@ export function normalizeRows(input: Record<string, unknown>[]): Row[] {
         throw Error("Incomplete financial record");
     if (!/^\d{10}$/.test(String(r.cik)))
       throw Error("Invalid company identifier");
-    for (const key of ["filing_url", "revenue_source_url"] as const) {
-      if (key === "revenue_source_url" && (r[key] == null || r[key] === "")) {
+    for (const key of ["filing_url", "revenue_source_url", "capex_source_url"] as const) {
+      if (
+        (key === "revenue_source_url" || key === "capex_source_url") &&
+        (r[key] == null || r[key] === "")
+      ) {
         r[key] = null;
         continue;
       }
@@ -182,7 +188,9 @@ export function effectiveLiquidity(r: Row, stripCaptive: boolean) {
     };
   }
   const hasIndustrialSplit =
-    r.industrial_cash_usd_m != null || r.industrial_current_debt_usd_m != null;
+    r.industrial_cash_usd_m != null ||
+    r.industrial_current_debt_usd_m != null ||
+    r.captive_finance_current_debt_usd_m != null;
   if (!hasIndustrialSplit) {
     return {
       cash: r.cash_usd_m,
@@ -192,8 +200,9 @@ export function effectiveLiquidity(r: Row, stripCaptive: boolean) {
       stripped: false,
     };
   }
-  const cash = r.industrial_cash_usd_m ?? r.cash_usd_m;
-  const debt = r.industrial_current_debt_usd_m ?? r.current_debt_usd_m;
+  // Require matching industrial scope for both cash and debt; never blend consolidated cash with industrial debt.
+  const cash = r.industrial_cash_usd_m ?? null;
+  const debt = r.industrial_current_debt_usd_m ?? null;
   const coverage = cash != null && debt != null && debt > 0 ? cash / debt : null;
   return {
     cash,
@@ -375,6 +384,11 @@ export function buildReviewMemoMarkdown(
     `- **Accession:** \`${r.accession}\``,
     `- **SEC Filing URL:** ${r.filing_url}`,
     r.revenue_source_url ? `- **Annual Revenue Filing URL:** ${r.revenue_source_url}` : "",
+    r.capex_source_accession && r.capex_source_accession !== r.accession
+      ? `- **CapEx Comparative Source:** \`${r.capex_source_accession}\` (filed \`${
+          r.capex_source_filing_date || "N/A"
+        }\`${r.capex_source_url ? ` — ${r.capex_source_url}` : ""})`
+      : "",
     ``,
     `## Financial Position`,
     `| Metric | Value | Source Tag | Metric Basis |`,

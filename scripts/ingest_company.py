@@ -12,12 +12,68 @@ import load_sector_data as loader
 import sector_financials as data
 
 
+def _extract_filings_from_block(block):
+    forms = block.get("form", [])
+    accessions = block.get("accessionNumber", [])
+    filing_dates = block.get("filingDate", [])
+    report_dates = block.get("reportDate", [])
+    filings = []
+    for form, accn, filed, report in zip(forms, accessions, filing_dates, report_dates):
+        if form in ("10-K", "10-Q") and accn and filed and report:
+            filings.append(
+                {
+                    "form": form,
+                    "accession": accn,
+                    "filing_date": filed,
+                    "period_end": report,
+                }
+            )
+    return filings
+
+
+def _extract_recent_filings(submissions):
+    """Collect 10-K and 10-Q filings from recent and any archived SEC submissions blocks."""
+    filings_root = submissions.get("filings", {})
+    seen = set()
+    filings = []
+    blocks = [filings_root.get("recent", {}), *filings_root.get("archived_payloads", [])]
+    for block in blocks:
+        for item in _extract_filings_from_block(block):
+            if item["accession"] not in seen:
+                seen.add(item["accession"])
+                filings.append(item)
+    return filings
+
+
+def fetch_all_submissions(cik, agent, start_year):
+    """Fetch primary submissions JSON and any archived submission files covering start_year."""
+    submissions = json.loads(
+        data.fetch(f"https://data.sec.gov/submissions/CIK{cik}.json", agent).decode("utf8")
+    )
+    archive_files = submissions.get("filings", {}).get("files", [])
+    archived_payloads = []
+    for meta in archive_files:
+        name = meta.get("name", "")
+        if not name:
+            continue
+        filing_to = str(meta.get("filingTo") or "")
+        to_year = int(filing_to[:4]) if filing_to[:4].isdigit() else None
+        if to_year is not None and to_year < start_year - 1:
+            continue
+        payload = json.loads(
+            data.fetch(f"https://data.sec.gov/submissions/{name}", agent).decode("utf8")
+        )
+        archived_payloads.append(payload)
+    if archived_payloads:
+        submissions.setdefault("filings", {})["archived_payloads"] = archived_payloads
+    return submissions
+
+
 def summarize_filing_availability(submissions, companyfacts):
     """Inspect SEC submissions & companyfacts to see what periodic 10-Q/10-K history exists."""
     recent = submissions.get("filings", {}).get("recent", {})
     forms = recent.get("form", [])
     filing_dates = recent.get("filingDate", [])
-    report_dates = recent.get("reportDate", [])
     periodic = _extract_recent_filings(submissions)
     report_years = sorted(
         {int(f["period_end"][:4]) for f in periodic if f.get("period_end", "")[:4].isdigit()}
@@ -35,49 +91,60 @@ def summarize_filing_availability(submissions, companyfacts):
     }
 
 
-def _extract_recent_filings(submissions):
-    """Collect 10-K and 10-Q filings metadata from SEC submissions JSON."""
-    recent = submissions.get("filings", {}).get("recent", {})
-    forms = recent.get("form", [])
-    accessions = recent.get("accessionNumber", [])
-    filing_dates = recent.get("filingDate", [])
-    report_dates = recent.get("reportDate", [])
-    filings = []
-    for form, accn, filed, report in zip(forms, accessions, filing_dates, report_dates):
-        if form in ("10-K", "10-Q") and accn and filed and report:
-            filings.append(
-                {
-                    "form": form,
-                    "accession": accn,
-                    "filing_date": filed,
-                    "period_end": report,
-                }
-            )
-    return filings
+def _resolve_fiscal_period(companyfacts, accession, period_end, form):
+    """Verify fiscal (year, quarter) explicitly from SEC facts/durations without calendar-month guessing."""
+    us_gaap = companyfacts.get("facts", {}).get("us-gaap", {})
+    dei = companyfacts.get("facts", {}).get("dei", {})
+    probe_tags = (
+        *data.OCF_TAGS,
+        *data.REVENUE_TAGS,
+        "NetIncomeLoss",
+        "Assets",
+        "LiabilitiesCurrent",
+        "CashAndCashEquivalentsAtCarryingValue",
+    )
+    explicit_fps = set()
+    explicit_fys = set()
+    duration_quarters = set()
 
+    for item in dei.get("DocumentFiscalPeriodFocus", {}).get("units", {}).get("pure", []):
+        if item.get("accn") == accession and item.get("end") == period_end and item.get("val"):
+            explicit_fps.add(str(item["val"]).upper())
+    for item in dei.get("DocumentFiscalYearFocus", {}).get("units", {}).get("pure", []):
+        if item.get("accn") == accession and item.get("end") == period_end and item.get("val"):
+            explicit_fys.add(int(item["val"]))
 
-def _period_quarter_from_facts(concepts, accession, period_end, form):
-    if form == "10-K":
-        return 4
-    for tag in data.OCF_TAGS:
-        for item in concepts.get(tag, {}).get("units", {}).get("USD", []):
-            if item.get("accn") == accession and item.get("end") == period_end and item.get("start"):
+    for tag in probe_tags:
+        for item in us_gaap.get(tag, {}).get("units", {}).get("USD", []):
+            if item.get("accn") != accession or item.get("end") != period_end:
+                continue
+            if item.get("fp"):
+                explicit_fps.add(str(item["fp"]).upper())
+            if item.get("fy"):
+                explicit_fys.add(int(item["fy"]))
+            if form == "10-Q" and item.get("start") and tag in (*data.OCF_TAGS, *data.REVENUE_TAGS, "NetIncomeLoss"):
                 days = (date.fromisoformat(period_end) - date.fromisoformat(item["start"])).days
                 if 50 <= days <= 125:
-                    return 1
-                if 140 <= days <= 215:
-                    return 2
-                if 230 <= days <= 305:
-                    return 3
-    # Fallback to calendar month when duration isn't on OCF
-    month = date.fromisoformat(period_end).month
-    if month in (1, 2, 3):
-        return 1
-    if month in (4, 5, 6):
-        return 2
-    if month in (7, 8, 9):
-        return 3
-    return None
+                    duration_quarters.add(1)
+                elif 140 <= days <= 215:
+                    duration_quarters.add(2)
+                elif 230 <= days <= 305:
+                    duration_quarters.add(3)
+
+    quarter = None
+    if form == "10-K":
+        quarter = 4
+    elif len(duration_quarters) == 1:
+        quarter = next(iter(duration_quarters))
+    else:
+        q_fps = {int(fp[1]) for fp in explicit_fps if fp in ("Q1", "Q2", "Q3")}
+        if len(q_fps) == 1:
+            quarter = next(iter(q_fps))
+
+    if quarter is None:
+        return None, None
+    fy = next(iter(explicit_fys)) if len(explicit_fys) == 1 else date.fromisoformat(period_end).year
+    return fy, quarter
 
 
 def _instant_fact(concepts, tag, accession, period_end):
@@ -109,21 +176,31 @@ def _ytd_fact(concepts, tag, accession, period_end, quarter):
     return _ytd_fact_with_start(concepts, tag, accession, period_end, quarter)[0]
 
 
-def _comparative_ytd_fact(concepts, tag, start_date, end_date):
+def _comparative_ytd_fact(concepts, tag, start_date, end_date, cik):
     if not start_date or not end_date:
-        return None
-    vals = {
-        Decimal(str(v["val"]))
-        for v in concepts.get(tag, {}).get("units", {}).get("USD", [])
-        if v.get("start") == start_date
-        and v.get("end") == end_date
-        and v.get("form") in ("10-Q", "10-K")
-    }
+        return None, None, None, None
+    matches = []
+    vals = set()
+    for v in concepts.get(tag, {}).get("units", {}).get("USD", []):
+        if (
+            v.get("start") == start_date
+            and v.get("end") == end_date
+            and v.get("form") in ("10-Q", "10-K")
+            and v.get("accn")
+        ):
+            val = Decimal(str(v["val"]))
+            vals.add(val)
+            matches.append((v.get("filed") or "9999-99-99", v["accn"], val))
     if len(vals) == 1:
         val = next(iter(vals))
-        if val >= 0:
-            return val
-    return None
+        if val >= 0 and matches:
+            filed, accn, _ = min(matches, key=lambda x: (x[0], x[1]))
+            filed_date = None if filed == "9999-99-99" else filed
+            comp_url = (
+                f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn.replace('-', '')}/{accn}-index.html"
+            )
+            return val, accn, filed_date, comp_url
+    return None, None, None, None
 
 
 def _resolve_cash_companyfacts(concepts, cik, accession, period_end):
@@ -220,19 +297,9 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
     by_quarter = {}
     for f in sorted(filings, key=lambda x: (x["filing_date"], x["accession"])):
         period_end = f["period_end"]
-        q = _period_quarter_from_facts(concepts, f["accession"], period_end, f["form"])
-        if q is None:
+        fy, q = _resolve_fiscal_period(companyfacts, f["accession"], period_end, f["form"])
+        if q is None or fy is None:
             continue
-        fy = date.fromisoformat(period_end).year
-        # Align Q4 fiscal year using companyfacts fy if available on 10-K OCF/Revenues
-        for tag in (*data.OCF_TAGS, *data.REVENUE_TAGS):
-            for item in concepts.get(tag, {}).get("units", {}).get("USD", []):
-                if item.get("accn") == f["accession"] and item.get("end") == period_end and item.get("fy"):
-                    fy = int(item["fy"])
-                    break
-            else:
-                continue
-            break
         if not start_year <= fy <= end_year:
             continue
         key = (fy, q)
@@ -271,16 +338,21 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
                     break
 
             capex, capex_tag, capex_basis = None, "", ""
+            capex_src_accn, capex_src_date, capex_src_url = None, None, None
             for entry in data.CAPEX_ENTRIES:
                 val = _ytd_fact(concepts, entry["tag"], accn, period_end, q)
                 if val is not None:
                     capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
+                    capex_src_accn, capex_src_date, capex_src_url = accn, item["filing_date"], filing_url
                     break
             if capex is None and ytd_start:
                 for entry in data.CAPEX_ENTRIES:
-                    val = _comparative_ytd_fact(concepts, entry["tag"], ytd_start, period_end)
+                    val, comp_accn, comp_date, comp_url = _comparative_ytd_fact(
+                        concepts, entry["tag"], ytd_start, period_end, cik
+                    )
                     if val is not None:
                         capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
+                        capex_src_accn, capex_src_date, capex_src_url = comp_accn, comp_date, comp_url
                         break
 
             debt, debt_tags, debt_basis, debt_issue = _resolve_debt_companyfacts(
@@ -318,7 +390,7 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
                     ("cash_usd_m", cash),
                     ("current_debt_usd_m", debt),
                     ("ocf_ytd_usd_m", ocf),
-                    ("capex_ytd_usd_m", capex),
+                    ("capex_ytd_usd_m", capex if capex_src_accn == accn else None),
                 ]
                 if v is not None
             ]
@@ -350,6 +422,9 @@ def build_company_rows(submissions, companyfacts, start_year, end_year):
                 "debt_source_tags": debt_tags,
                 "ocf_source_tag": ocf_tag,
                 "capex_source_tag": capex_tag,
+                "capex_source_accession": capex_src_accn,
+                "capex_source_filing_date": capex_src_date,
+                "capex_source_url": capex_src_url,
                 "cash_basis": cash_basis,
                 "debt_basis": debt_basis,
                 "ocf_basis": ocf_basis,
@@ -444,9 +519,7 @@ def main():
     if not url:
         raise ValueError("Set the NEON_DATABASE_URL Actions secret.")
 
-    submissions = json.loads(
-        data.fetch(f"https://data.sec.gov/submissions/CIK{cik}.json", agent).decode("utf8")
-    )
+    submissions = fetch_all_submissions(cik, agent, args.start_year)
     companyfacts = json.loads(
         data.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", agent).decode("utf8")
     )
