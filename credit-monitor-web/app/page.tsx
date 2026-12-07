@@ -146,6 +146,25 @@ export default function Home() {
     [ingestTopN, setIngestTopN] = useState(5),
     [ingestSubmitting, setIngestSubmitting] = useState(false),
     [ingestError, setIngestError] = useState(""),
+    [historyOpen, setHistoryOpen] = useState(false),
+    [historyLoading, setHistoryLoading] = useState(false),
+    [workflowHistory, setWorkflowHistory] = useState<
+      Array<{
+        request_id: string;
+        workflow: string;
+        kind: "company" | "sector";
+        label: string;
+        params: Record<string, string | number>;
+        dispatched_at: string;
+        status?: string;
+        conclusion?: string | null;
+        run_id?: number | null;
+        html_url?: string | null;
+        updated_at?: string;
+        actor?: string;
+        source?: "dashboard" | "github";
+      }>
+    >([]),
     [activeJob, setActiveJob] = useState<{
       request_id: string;
       label: string;
@@ -185,8 +204,32 @@ export default function Home() {
       setLoading(false);
     }
   }
+  async function refreshWorkflowHistory(showSpinner = false) {
+    if (showSpinner) setHistoryLoading(true);
+    try {
+      const res = await fetch("/api/ingest/jobs", { cache: "no-store" });
+      if (!res.ok) return;
+      const payload = await res.json();
+      const runs = Array.isArray(payload.runs) ? payload.runs : [];
+      setWorkflowHistory(runs);
+      if (payload.activeRun) {
+        setActiveJob({
+          request_id: payload.activeRun.request_id,
+          label: payload.activeRun.label,
+          status: payload.activeRun.status || "queued",
+          conclusion: payload.activeRun.conclusion ?? null,
+          html_url: payload.activeRun.html_url ?? null,
+        });
+      }
+    } catch {
+      // Ignore transient polling errors
+    } finally {
+      if (showSpinner) setHistoryLoading(false);
+    }
+  }
   useEffect(() => {
     readData();
+    refreshWorkflowHistory();
     setSecSectorsLoading(true);
     fetch("/api/sectors", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : { items: [] }))
@@ -213,6 +256,7 @@ export default function Home() {
         setInfo(false);
         setFocused(null);
         setIngestOpen(false);
+        setHistoryOpen(false);
         setMobile(false);
       }
     };
@@ -285,6 +329,33 @@ export default function Home() {
     if (!activeJob || activeJob.status === "completed") return;
     const timer = setInterval(async () => {
       try {
+        if (activeJob.request_id.startsWith("github-")) {
+          const res = await fetch("/api/ingest/jobs", { cache: "no-store" });
+          if (!res.ok) return;
+          const payload = await res.json();
+          const runs = Array.isArray(payload.runs) ? payload.runs : [];
+          setWorkflowHistory(runs);
+          const match = runs.find(
+            (r: { request_id: string }) => r.request_id === activeJob.request_id
+          );
+          if (match) {
+            setActiveJob((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: match.status || prev.status,
+                    conclusion: match.conclusion ?? null,
+                    html_url: match.html_url ?? prev.html_url,
+                  }
+                : null
+            );
+            if (match.status === "completed" && match.conclusion === "success") {
+              setToast(`${activeJob.label} completed. Refreshing dataset.`);
+              readData();
+            }
+          }
+          return;
+        }
         const res = await fetch(
           `/api/ingest/jobs/${encodeURIComponent(activeJob.request_id)}`,
           { cache: "no-store" }
@@ -292,9 +363,12 @@ export default function Home() {
         if (!res.ok) return;
         const job = await res.json();
         setActiveJob((prev) => (prev ? { ...prev, ...job } : null));
-        if (job.status === "completed" && job.conclusion === "success") {
-          setToast(`${activeJob.label} completed. Refreshing dataset.`);
-          readData();
+        if (job.status === "completed") {
+          refreshWorkflowHistory();
+          if (job.conclusion === "success") {
+            setToast(`${activeJob.label} completed. Refreshing dataset.`);
+            readData();
+          }
         }
       } catch {}
     }, 6000);
@@ -473,6 +547,9 @@ export default function Home() {
     setIngestSubmitting(true);
     try {
       const isCompany = ingestTab === "company";
+      const sectorSummary = selectedSectors
+        .map((sic) => secSectorMap[sic] || `SIC ${sic}`)
+        .join(", ");
       const res = await fetch(
         isCompany ? "/api/ingest/company" : "/api/ingest/sector",
         {
@@ -480,9 +557,15 @@ export default function Home() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(
             isCompany
-              ? { cik: chosenCik, start_year: ingestStart, end_year: ingestEnd }
+              ? {
+                  cik: chosenCik,
+                  label: chosenLabel || chosenCik,
+                  start_year: ingestStart,
+                  end_year: ingestEnd,
+                }
               : {
                   industries: selectedSectors.join(","),
+                  industry_names: sectorSummary,
                   start_year: ingestStart,
                   end_year: ingestEnd,
                   top_n: ingestTopN,
@@ -492,9 +575,6 @@ export default function Home() {
       );
       const payload = await res.json();
       if (!res.ok) throw Error(payload.error || "Unable to dispatch ingestion.");
-      const sectorSummary = selectedSectors
-        .map((sic) => secSectorMap[sic] || `SIC ${sic}`)
-        .join(", ");
       setActiveJob({
         request_id: payload.request_id,
         label: isCompany
@@ -504,12 +584,60 @@ export default function Home() {
         conclusion: null,
         html_url: null,
       });
+      refreshWorkflowHistory();
       setIngestOpen(false);
       setToast("Dispatched Python GitHub Action.");
     } catch (err) {
       setIngestError(err instanceof Error ? err.message : "Dispatch failed.");
     } finally {
       setIngestSubmitting(false);
+    }
+  }
+  async function rerunWorkflowEntry(entry: {
+    kind: "company" | "sector";
+    label: string;
+    params: Record<string, string | number>;
+  }) {
+    const p = entry.params || {};
+    try {
+      const isCompany = entry.kind === "company";
+      const res = await fetch(
+        isCompany ? "/api/ingest/company" : "/api/ingest/sector",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            isCompany
+              ? {
+                  cik: String(p.cik || ""),
+                  label: String(p.company || entry.label || p.cik || ""),
+                  start_year: Number(p.start_year || 2021),
+                  end_year: Number(p.end_year || 2026),
+                }
+              : {
+                  industries: String(p.industries || ""),
+                  industry_names: String(p.industry_names || ""),
+                  start_year: Number(p.start_year || 2021),
+                  end_year: Number(p.end_year || 2025),
+                  top_n: Number(p.top_n || 5),
+                }
+          ),
+        }
+      );
+      const payload = await res.json();
+      if (!res.ok) throw Error(payload.error || "Unable to re-dispatch workflow.");
+      setActiveJob({
+        request_id: payload.request_id,
+        label: entry.label,
+        status: "queued",
+        conclusion: null,
+        html_url: null,
+      });
+      setHistoryOpen(false);
+      refreshWorkflowHistory();
+      setToast(`Re-dispatched ${entry.label}.`);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Unable to re-run workflow.");
     }
   }
   const navigate = (v: View) => {
@@ -572,11 +700,23 @@ export default function Home() {
         </nav>
         <div className="nav-label second-label">DATA & REPORTING</div>
         <nav>
-          <a href={workflow} target="_blank" rel="noreferrer">
-            <RefreshCw size={19} />
+          <button
+            onClick={() => {
+              setHistoryOpen(true);
+              refreshWorkflowHistory(true);
+            }}
+          >
+            <RefreshCw
+              size={19}
+              className={activeJob && activeJob.status !== "completed" ? "spin" : ""}
+            />
             Pipeline runs
-            <ExternalLink size={14} className="trailing" />
-          </a>
+            {activeJob && activeJob.status !== "completed" ? (
+              <span className="nav-count amber">Live</span>
+            ) : workflowHistory.length > 0 ? (
+              <span className="nav-count">{workflowHistory.length}</span>
+            ) : null}
+          </button>
           <button onClick={() => setInfo(true)}>
             <ChartColumn size={19} />
             Power BI & connection
@@ -919,6 +1059,17 @@ export default function Home() {
                 </span>
               </div>
               <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                <button
+                  type="button"
+                  className="source-link"
+                  style={{ background: "transparent", border: 0, cursor: "pointer" }}
+                  onClick={() => {
+                    setHistoryOpen(true);
+                    refreshWorkflowHistory(true);
+                  }}
+                >
+                  Run history
+                </button>
                 {activeJob.html_url && (
                   <a
                     className="source-link"
@@ -2056,18 +2207,149 @@ export default function Home() {
                 {ingestError}
               </p>
             )}
-            <button
-              className="button button-green"
-              type="submit"
-              disabled={
-                ingestSubmitting ||
-                (ingestTab === "company" && !chosenCik) ||
-                (ingestTab === "sector" && selectedSectors.length === 0)
-              }
-            >
-              {ingestSubmitting ? "Dispatching…" : "Dispatch Python workflow"}
-            </button>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <button
+                className="button button-green"
+                type="submit"
+                disabled={
+                  ingestSubmitting ||
+                  (ingestTab === "company" && !chosenCik) ||
+                  (ingestTab === "sector" && selectedSectors.length === 0)
+                }
+              >
+                {ingestSubmitting ? "Dispatching…" : "Dispatch Python workflow"}
+              </button>
+              <button
+                className="button button-white"
+                type="button"
+                onClick={() => {
+                  setIngestOpen(false);
+                  setHistoryOpen(true);
+                  refreshWorkflowHistory(true);
+                }}
+              >
+                Workflow history
+              </button>
+            </div>
           </form>
+        </Modal>
+      )}
+      {historyOpen && (
+        <Modal
+          title="Workflow runs & trigger history"
+          close={() => setHistoryOpen(false)}
+          wide
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <span style={{ fontSize: 12, color: "var(--muted)" }}>
+              Live status from GitHub Actions + saved trigger parameters
+            </span>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className="button button-white"
+                style={{ padding: "5px 10px", fontSize: 12 }}
+                onClick={() => refreshWorkflowHistory(true)}
+                disabled={historyLoading}
+              >
+                <RefreshCw size={13} className={historyLoading ? "spin" : ""} />
+                Refresh
+              </button>
+              <a
+                className="button button-white"
+                style={{ padding: "5px 10px", fontSize: 12 }}
+                href={workflow}
+                target="_blank"
+                rel="noreferrer"
+              >
+                GitHub Actions
+                <ExternalLink size={12} />
+              </a>
+            </div>
+          </div>
+          {historyLoading && !workflowHistory.length ? (
+            <p className="muted-note">Loading recent GitHub Actions runs…</p>
+          ) : !workflowHistory.length ? (
+            <p className="muted-note">No recent workflow runs found.</p>
+          ) : (
+            <div className="history-list">
+              {workflowHistory.map((run) => {
+                const st = run.status || "queued";
+                const conc = run.conclusion;
+                const badgeClass =
+                  st !== "completed"
+                    ? "queued"
+                    : conc === "success"
+                    ? "ok"
+                    : "fail";
+                const badgeText =
+                  st !== "completed"
+                    ? st.replace("_", " ")
+                    : (conc || "completed").replace("_", " ");
+                const paramEntries = Object.entries(run.params || {}).filter(
+                  ([, v]) => v !== "" && v != null
+                );
+                return (
+                  <div className="audit-candidate" key={run.request_id}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        marginBottom: 4,
+                      }}
+                    >
+                      <strong style={{ fontSize: 13 }}>{run.label}</strong>
+                      <span className={"status-pill " + badgeClass}>
+                        {badgeText}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>
+                      {run.kind === "company" ? "Single Company" : "Full SEC Sector"}
+                      {" · "}
+                      {run.source === "github" ? "Triggered on GitHub" : "Triggered from Dashboard"}
+                      {" · "}
+                      {new Date(run.dispatched_at).toLocaleString()}
+                    </div>
+                    {paramEntries.length > 0 && (
+                      <div className="history-params">
+                        {paramEntries.map(([k, v]) => (
+                          <span key={k} className="history-param-chip">
+                            <strong>{k}:</strong> {String(v)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div style={{ display: "flex", gap: 10, marginTop: 6, alignItems: "center" }}>
+                      {run.html_url && (
+                        <a
+                          className="source-link"
+                          href={run.html_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          View run
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                      {paramEntries.length > 0 && (
+                        <button
+                          type="button"
+                          className="button button-white"
+                          style={{ padding: "3px 9px", fontSize: 11 }}
+                          onClick={() => rerunWorkflowEntry(run)}
+                        >
+                          <RefreshCw size={11} />
+                          Re-run
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </Modal>
       )}
     </div>

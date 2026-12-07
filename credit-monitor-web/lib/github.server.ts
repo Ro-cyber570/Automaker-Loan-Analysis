@@ -1,10 +1,34 @@
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 
 const DEFAULT_REPO = "Ro-cyber570/Automaker-Loan-Analysis";
 const BRANCH = "main";
+const HISTORY_FILE = path.join(process.cwd(), ".cache", "workflow-history.json");
+const TRACKED_WORKFLOW_PATHS = new Set([
+  ".github/workflows/ingest-company-to-neon.yml",
+  ".github/workflows/load-sectors-to-neon.yml",
+]);
 
-// Server-side in-memory cooldown to enforce max 1 concurrent dispatch per workflow.
+export type WorkflowHistoryEntry = {
+  request_id: string;
+  workflow: "ingest-company-to-neon.yml" | "load-sectors-to-neon.yml";
+  kind: "company" | "sector";
+  label: string;
+  params: Record<string, string | number>;
+  dispatched_at: string;
+  status?: string;
+  conclusion?: string | null;
+  run_id?: number | null;
+  html_url?: string | null;
+  updated_at?: string;
+  actor?: string;
+  source?: "dashboard" | "github";
+};
+
+// Server-side in-memory cooldown and fallback history store.
 const activeDispatches = new Map<string, { request_id: string; started_at: number }>();
+let memoryHistory: WorkflowHistoryEntry[] = [];
 
 function githubConfig() {
   const token = process.env.GH_TOKEN?.trim();
@@ -15,9 +39,38 @@ function githubConfig() {
   return { token, repo };
 }
 
-async function githubFetch(path: string, init: RequestInit = {}) {
+async function readLocalHistory(): Promise<WorkflowHistoryEntry[]> {
+  try {
+    const raw = await fs.readFile(HISTORY_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      memoryHistory = parsed;
+      return parsed;
+    }
+  } catch {
+    // Missing or unreadable cache file falls back to memoryHistory.
+  }
+  return memoryHistory;
+}
+
+async function saveLocalHistoryEntry(entry: WorkflowHistoryEntry): Promise<void> {
+  const existing = await readLocalHistory();
+  const next = [
+    entry,
+    ...existing.filter((item) => item.request_id !== entry.request_id),
+  ].slice(0, 30);
+  memoryHistory = next;
+  try {
+    await fs.mkdir(path.dirname(HISTORY_FILE), { recursive: true });
+    await fs.writeFile(HISTORY_FILE, JSON.stringify(next, null, 2), "utf8");
+  } catch {
+    // Ignore write failures in read-only environments.
+  }
+}
+
+async function githubFetch(apiPath: string, init: RequestInit = {}) {
   const { token, repo } = githubConfig();
-  const url = `https://api.github.com/repos/${repo}${path}`;
+  const url = `https://api.github.com/repos/${repo}${apiPath}`;
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -50,9 +103,14 @@ export async function hasActiveWorkflowRun(workflowFile: string): Promise<boolea
 }
 
 export async function dispatchWorkflow(
-  workflowFile: string,
+  workflowFile: "ingest-company-to-neon.yml" | "load-sectors-to-neon.yml",
   prefix: string,
-  inputs: Record<string, string>
+  inputs: Record<string, string>,
+  meta?: {
+    kind: "company" | "sector";
+    label: string;
+    params: Record<string, string | number>;
+  }
 ): Promise<{ request_id: string }> {
   if (await hasActiveWorkflowRun(workflowFile)) {
     const err = new Error("An ingestion workflow is already queued or running.");
@@ -75,8 +133,34 @@ export async function dispatchWorkflow(
     throw new Error(`GitHub dispatch failed (${res.status}): ${text}`);
   }
   activeDispatches.set(workflowFile, { request_id, started_at: Date.now() });
+  await saveLocalHistoryEntry({
+    request_id,
+    workflow: workflowFile,
+    kind: meta?.kind || (workflowFile.includes("company") ? "company" : "sector"),
+    label: meta?.label || request_id,
+    params: meta?.params || inputs,
+    dispatched_at: new Date().toISOString(),
+    status: "queued",
+    conclusion: null,
+    run_id: null,
+    html_url: null,
+    source: "dashboard",
+  });
   return { request_id };
 }
+
+type GithubRunItem = {
+  id: number;
+  name: string;
+  display_title: string;
+  path?: string;
+  status: string;
+  conclusion: string | null;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  actor?: { login?: string };
+};
 
 export async function findRunByRequestId(requestId: string) {
   const res = await githubFetch(
@@ -85,18 +169,7 @@ export async function findRunByRequestId(requestId: string) {
   if (!res.ok) {
     throw new Error(`Unable to inspect GitHub Actions runs (${res.status}).`);
   }
-  const data = (await res.json()) as {
-    workflow_runs?: Array<{
-      id: number;
-      name: string;
-      display_title: string;
-      status: string;
-      conclusion: string | null;
-      html_url: string;
-      created_at: string;
-      updated_at: string;
-    }>;
-  };
+  const data = (await res.json()) as { workflow_runs?: GithubRunItem[] };
   const match = data.workflow_runs?.find(
     (r) => r.display_title === requestId || r.name === requestId
   );
@@ -122,4 +195,76 @@ export async function findRunByRequestId(requestId: string) {
     html_url: match.html_url,
     updated_at: match.updated_at,
   };
+}
+
+export async function listWorkflowHistory(): Promise<{
+  runs: WorkflowHistoryEntry[];
+  activeRun: WorkflowHistoryEntry | null;
+}> {
+  const local = await readLocalHistory();
+  let ghRuns: GithubRunItem[] = [];
+  try {
+    const res = await githubFetch(
+      `/actions/runs?branch=${BRANCH}&event=workflow_dispatch&per_page=25`
+    );
+    if (res.ok) {
+      const payload = (await res.json()) as { workflow_runs?: GithubRunItem[] };
+      ghRuns = (payload.workflow_runs || []).filter(
+        (r) => !r.path || TRACKED_WORKFLOW_PATHS.has(r.path)
+      );
+    }
+  } catch {
+    // Return local history if GitHub API is temporarily unreachable.
+  }
+
+  const matchedGhIds = new Set<number>();
+  const merged: WorkflowHistoryEntry[] = local.map((entry) => {
+    const match = ghRuns.find(
+      (r) => r.display_title === entry.request_id || r.name === entry.request_id
+    );
+    if (!match) {
+      return entry;
+    }
+    matchedGhIds.add(match.id);
+    if (match.status === "completed") {
+      for (const [k, v] of activeDispatches.entries()) {
+        if (v.request_id === entry.request_id) activeDispatches.delete(k);
+      }
+    }
+    return {
+      ...entry,
+      status: match.status,
+      conclusion: match.conclusion,
+      run_id: match.id,
+      html_url: match.html_url,
+      updated_at: match.updated_at,
+      actor: match.actor?.login,
+    };
+  });
+
+  for (const r of ghRuns) {
+    if (matchedGhIds.has(r.id)) continue;
+    const isCompany = (r.path || "").includes("ingest-company");
+    merged.push({
+      request_id: `github-${r.id}`,
+      workflow: isCompany ? "ingest-company-to-neon.yml" : "load-sectors-to-neon.yml",
+      kind: isCompany ? "company" : "sector",
+      label: r.display_title || r.name,
+      params: {},
+      dispatched_at: r.created_at,
+      status: r.status,
+      conclusion: r.conclusion,
+      run_id: r.id,
+      html_url: r.html_url,
+      updated_at: r.updated_at,
+      actor: r.actor?.login,
+      source: "github",
+    });
+  }
+
+  merged.sort((a, b) => b.dispatched_at.localeCompare(a.dispatched_at));
+  const runs = merged.slice(0, 20);
+  const activeRun =
+    runs.find((r) => r.status && r.status !== "completed") || null;
+  return { runs, activeRun };
 }

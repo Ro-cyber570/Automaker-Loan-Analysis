@@ -1070,3 +1070,40 @@ th {
 .ticker-results button.is-selected {
   background: #f2f8f4;
 }
+.history-list {
+  max-height: 400px;
+  overflow: auto;
+  padding-right: 2px;
+}
+.history-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.history-param-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #eff3f0;
+  color: var(--ink);
+}
+.status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+.status-pill.ok {
+  background: #e6f4ec;
+  color: #1c5b4a;
+}
+.status-pill.queued {
+  background: #fef3dc;
+  color: #8b5a00;
+}
+.status-pill.fail {
+  background: #fde8e8;
+  color: #9e2a2b;
+}

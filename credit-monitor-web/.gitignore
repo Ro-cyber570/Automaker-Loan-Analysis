@@ -38,6 +38,7 @@ yarn-error.log*
 # Workspace scaffolding and publication archives
 /.agents/
 /.codex/
+/.cache/
 /outputs/
 /work/
 

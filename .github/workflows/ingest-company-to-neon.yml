@@ -1,5 +1,5 @@
 name: Ingest single company to Neon
-run-name: ${{ inputs.request_id || format('Ingest company {0}', inputs.cik) }}
+run-name: ${{ inputs.request_id || 'Ingest single company to Neon' }}
 on:
   workflow_dispatch:
     inputs:

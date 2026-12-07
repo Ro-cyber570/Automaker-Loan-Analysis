@@ -6,7 +6,13 @@ export const runtime = "nodejs";
 const headers = { "Cache-Control": "private, no-store" };
 
 export async function POST(request: Request) {
-  let body: { industries?: string; start_year?: number; end_year?: number; top_n?: number };
+  let body: {
+    industries?: string;
+    industry_names?: string;
+    start_year?: number;
+    end_year?: number;
+    top_n?: number;
+  };
   try {
     body = await request.json();
   } catch {
@@ -44,15 +50,32 @@ export async function POST(request: Request) {
     return Response.json({ error: "top_n must be between 1 and 10." }, { status: 400, headers });
   }
   try {
-    const result = await dispatchWorkflow("load-sectors-to-neon.yml", "Sector request", {
-      industries: [...new Set(sics)].join(","),
-      start_year: String(startYear),
-      end_year: String(endYear),
-      top_n: String(topN),
-      preview_only: "false",
-    });
+    const uniqueSics = [...new Set(sics)];
+    const names = String(body.industry_names || "").trim() || uniqueSics.join(", ");
+    const result = await dispatchWorkflow(
+      "load-sectors-to-neon.yml",
+      "Sector request",
+      {
+        industries: uniqueSics.join(","),
+        start_year: String(startYear),
+        end_year: String(endYear),
+        top_n: String(topN),
+        preview_only: "false",
+      },
+      {
+        kind: "sector",
+        label: `Sector ingest (${names})`,
+        params: {
+          industries: uniqueSics.join(","),
+          industry_names: names,
+          start_year: startYear,
+          end_year: endYear,
+          top_n: topN,
+        },
+      }
+    );
     return Response.json(
-      { ...result, industries: [...new Set(sics)], status: "queued" },
+      { ...result, industries: uniqueSics, status: "queued" },
       { status: 202, headers }
     );
   } catch (err) {

@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 const headers = { "Cache-Control": "private, no-store" };
 
 export async function POST(request: Request) {
-  let body: { cik?: string; start_year?: number; end_year?: number };
+  let body: { cik?: string; label?: string; start_year?: number; end_year?: number };
   try {
     body = await request.json();
   } catch {
@@ -34,11 +34,26 @@ export async function POST(request: Request) {
     );
   }
   try {
-    const result = await dispatchWorkflow("ingest-company-to-neon.yml", "Company request", {
-      cik,
-      start_year: String(startYear),
-      end_year: String(endYear),
-    });
+    const labelText = String(body.label || "").trim() || `CIK ${cik}`;
+    const result = await dispatchWorkflow(
+      "ingest-company-to-neon.yml",
+      "Company request",
+      {
+        cik,
+        start_year: String(startYear),
+        end_year: String(endYear),
+      },
+      {
+        kind: "company",
+        label: `Company ingest (${labelText})`,
+        params: {
+          cik,
+          company: labelText,
+          start_year: startYear,
+          end_year: endYear,
+        },
+      }
+    );
     return Response.json(
       { ...result, cik, status: "queued" },
       { status: 202, headers }
