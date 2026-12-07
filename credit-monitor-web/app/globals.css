@@ -66,14 +66,40 @@ h3 {
 .sidebar {
   position: fixed;
   inset: 0 auto 0 0;
-  width: 222px;
-  padding: 25px 16px 14px;
+  width: 68px;
+  padding: 20px 10px 14px;
   display: flex;
   flex-direction: column;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   background: #143b34;
   color: #eaf5ec;
   z-index: 6;
+  transition: width 180ms ease, padding 180ms ease;
+}
+.app-shell.sidebar-expanded .sidebar {
+  width: 222px;
+  padding: 25px 16px 14px;
+}
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sidebar-pin {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: #b5c9c0;
+  flex-shrink: 0;
+}
+.sidebar-pin:hover,
+.sidebar-pin.active {
+  background: #2d584b;
+  color: #ffffff;
 }
 .brand,
 .workspace,
@@ -226,8 +252,45 @@ td small,
   padding-bottom: 0;
 }
 .main-shell {
-  margin-left: 222px;
+  margin-left: 68px;
   min-width: 0;
+  transition: margin-left 180ms ease;
+}
+.app-shell.sidebar-expanded .main-shell {
+  margin-left: 222px;
+}
+.app-shell:not(.sidebar-expanded) .brand {
+  justify-content: center;
+  padding: 0;
+  width: 100%;
+}
+.app-shell:not(.sidebar-expanded) .brand-text,
+.app-shell:not(.sidebar-expanded) .sidebar-pin,
+.app-shell:not(.sidebar-expanded) .workspace-text,
+.app-shell:not(.sidebar-expanded) .workspace-chevron,
+.app-shell:not(.sidebar-expanded) .nav-label,
+.app-shell:not(.sidebar-expanded) .nav-text,
+.app-shell:not(.sidebar-expanded) .nav-count,
+.app-shell:not(.sidebar-expanded) .source-note-text,
+.app-shell:not(.sidebar-expanded) .user-text {
+  display: none;
+}
+.app-shell:not(.sidebar-expanded) .workspace,
+.app-shell:not(.sidebar-expanded) .user,
+.app-shell:not(.sidebar-expanded) .sidebar nav button,
+.app-shell:not(.sidebar-expanded) .sidebar nav a,
+.app-shell:not(.sidebar-expanded) .help-button {
+  justify-content: center;
+  padding-inline: 0;
+}
+.app-shell:not(.sidebar-expanded) .source-note {
+  display: grid;
+  place-items: center;
+  padding: 10px 0;
+}
+.app-shell:not(.sidebar-expanded) .source-icon {
+  float: none;
+}
 }
 .topbar,
 .page-heading,
@@ -790,10 +853,10 @@ th {
   white-space: nowrap;
 }
 @media (max-width: 1150px) {
-  .sidebar {
+  .app-shell.sidebar-expanded .sidebar {
     width: 195px;
   }
-  .main-shell {
+  .app-shell.sidebar-expanded .main-shell {
     margin-left: 195px;
   }
   .kpi-grid {
@@ -810,13 +873,41 @@ th {
   .sidebar {
     transform: translateX(-100%);
     width: 230px;
+    padding: 25px 16px 14px;
     z-index: 9;
   }
   .sidebar.is-open {
     transform: none;
   }
-  .main-shell {
+  .main-shell,
+  .app-shell.sidebar-expanded .main-shell {
     margin-left: 0;
+  }
+  .app-shell:not(.sidebar-expanded) .brand-text,
+  .app-shell:not(.sidebar-expanded) .workspace-text,
+  .app-shell:not(.sidebar-expanded) .workspace-chevron,
+  .app-shell:not(.sidebar-expanded) .nav-label,
+  .app-shell:not(.sidebar-expanded) .nav-text,
+  .app-shell:not(.sidebar-expanded) .nav-count,
+  .app-shell:not(.sidebar-expanded) .source-note-text,
+  .app-shell:not(.sidebar-expanded) .user-text {
+    display: initial;
+  }
+  .app-shell:not(.sidebar-expanded) .brand,
+  .app-shell:not(.sidebar-expanded) .workspace,
+  .app-shell:not(.sidebar-expanded) .user,
+  .app-shell:not(.sidebar-expanded) .sidebar nav button,
+  .app-shell:not(.sidebar-expanded) .sidebar nav a,
+  .app-shell:not(.sidebar-expanded) .help-button {
+    justify-content: flex-start;
+    padding-inline: 10px;
+  }
+  .app-shell:not(.sidebar-expanded) .source-note {
+    display: block;
+    padding: 12px;
+  }
+  .app-shell:not(.sidebar-expanded) .source-icon {
+    float: right;
   }
   .mobile-menu {
     display: grid;

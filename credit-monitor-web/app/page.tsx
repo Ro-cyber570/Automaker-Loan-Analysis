@@ -34,6 +34,8 @@ import {
   ListFilter,
   LoaderCircle,
   Menu,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Search,
@@ -193,6 +195,8 @@ export default function Home() {
     [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<Metric>("cash_usd_m"),
     [showAllChart, setShowAllChart] = useState(true),
+    [sidebarHovered, setSidebarHovered] = useState(false),
+    [sidebarPinned, setSidebarPinned] = useState(false),
     [rules, setRules] = useState<Rules>({ cashDecline: 20, coverage: 1 }),
     [sort, setSort] = useState("review"),
     [toast, setToast] = useState("");
@@ -577,13 +581,20 @@ export default function Home() {
           (a.data_status === "review" ? 1 : 0))
   );
   const secMatchedCiks = new Set(secPickerMatches.map((m) => m.cik));
-  const filteredDirectory = directory.filter(
-    (r) =>
-      (r.company + " " + r.cik + " " + industryName(r.sic, r.industry, secSectorMap))
-        .toLowerCase()
-        .includes(search.toLowerCase()) ||
-      (search.trim().length > 0 && secMatchedCiks.has(r.cik))
-  );
+  const filteredDirectory = directory
+    .filter(
+      (r) =>
+        (r.company + " " + r.cik + " " + industryName(r.sic, r.industry, secSectorMap))
+          .toLowerCase()
+          .includes(search.toLowerCase()) ||
+        (search.trim().length > 0 && secMatchedCiks.has(r.cik))
+    )
+    .sort((a, b) => {
+      const aSel = selected.includes(a.cik) ? 0 : 1;
+      const bSel = selected.includes(b.cik) ? 0 : 1;
+      if (aSel !== bSel) return aSel - bSel;
+      return a.company.localeCompare(b.company);
+    });
   const loadedCiks = new Set(directory.map((r) => r.cik));
   const unloadedSecMatches = secPickerMatches.filter((m) => !loadedCiks.has(m.cik));
   const toggle = (id: string) =>
@@ -741,48 +752,67 @@ export default function Home() {
     setView(v);
     setMobile(false);
   };
+  const sidebarExpanded = sidebarPinned || sidebarHovered;
   return (
-    <div className="app-shell">
-      <aside className={"sidebar " + (mobile ? "is-open" : "")}>
-        <a className="brand" href="/">
-          <span className="brand-mark">
-            <Layers3 size={23} />
-          </span>
-          <span>
-            Credit<span className="brand-light">Scope</span>
-          </span>
-        </a>
+    <div className={"app-shell" + (sidebarExpanded ? " sidebar-expanded" : "")}>
+      <aside
+        className={"sidebar " + (mobile ? "is-open" : "")}
+        onMouseEnter={() => setSidebarHovered(true)}
+        onMouseLeave={() => setSidebarHovered(false)}
+      >
+        <div className="sidebar-header">
+          <a className="brand" href="/">
+            <span className="brand-mark">
+              <Layers3 size={23} />
+            </span>
+            <span className="brand-text">
+              Credit<span className="brand-light">Scope</span>
+            </span>
+          </a>
+          <button
+            type="button"
+            className={"sidebar-pin" + (sidebarPinned ? " active" : "")}
+            onClick={() => setSidebarPinned((p) => !p)}
+            title={sidebarPinned ? "Unpin sidebar (hover to expand)" : "Pin sidebar open"}
+            aria-label={sidebarPinned ? "Unpin sidebar" : "Pin sidebar open"}
+          >
+            {sidebarPinned ? <PinOff size={15} /> : <Pin size={15} />}
+          </button>
+        </div>
         <div className="workspace">
           <div className="workspace-avatar">RC</div>
-          <div>
+          <div className="workspace-text">
             <strong>Research workspace</strong>
             <span>Company financial monitor</span>
           </div>
-          <ChevronDown size={15} />
+          <ChevronDown size={15} className="workspace-chevron" />
         </div>
         <div className="nav-label">WORKSPACE</div>
         <nav aria-label="Main navigation">
           <button
             className={view === "overview" ? "active" : ""}
             onClick={() => navigate("overview")}
+            title="Overview"
           >
             <LayoutDashboard size={19} />
-            Overview
+            <span className="nav-text">Overview</span>
           </button>
           <button
             className={view === "companies" ? "active" : ""}
             onClick={() => navigate("companies")}
+            title="Companies"
           >
             <Building2 size={19} />
-            Companies
+            <span className="nav-text">Companies</span>
             <span className="nav-count">{directory.length || "—"}</span>
           </button>
           <button
             className={view === "quality" ? "active" : ""}
             onClick={() => navigate("quality")}
+            title="Data quality"
           >
             <ShieldCheck size={19} />
-            Data quality
+            <span className="nav-text">Data quality</span>
             {reviewRows.length > 0 && (
               <span className="nav-count amber">{reviewRows.length}</span>
             )}
@@ -790,9 +820,10 @@ export default function Home() {
           <button
             className={view === "sources" ? "active" : ""}
             onClick={() => navigate("sources")}
+            title="Filing sources"
           >
             <FileText size={19} />
-            Filing sources
+            <span className="nav-text">Filing sources</span>
           </button>
         </nav>
         <div className="nav-label second-label">DATA & REPORTING</div>
@@ -802,50 +833,53 @@ export default function Home() {
               setHistoryOpen(true);
               refreshWorkflowHistory(true);
             }}
+            title="Pipeline runs"
           >
             <RefreshCw
               size={19}
               className={activeJob && activeJob.status !== "completed" ? "spin" : ""}
             />
-            Pipeline runs
+            <span className="nav-text">Pipeline runs</span>
             {activeJob && activeJob.status !== "completed" ? (
               <span className="nav-count amber">Live</span>
             ) : workflowHistory.length > 0 ? (
               <span className="nav-count">{workflowHistory.length}</span>
             ) : null}
           </button>
-          <button onClick={() => setInfo(true)}>
+          <button onClick={() => setInfo(true)} title="Power BI & connection">
             <ChartColumn size={19} />
-            Power BI & connection
+            <span className="nav-text">Power BI & connection</span>
           </button>
         </nav>
         <div className="sidebar-bottom">
-          <div className="source-note">
+          <div className="source-note" title={data?.source === "neon" ? "Neon connected" : "Reporting view"}>
             <div className="source-icon">
               <Database size={17} />
             </div>
-            <strong>
-              {data?.source === "neon"
-                ? "Neon connected"
-                : data?.source === "snapshot"
-                ? "SEC data snapshot"
-                : "Reporting view"}
-            </strong>
-            <p>
-              {data?.source === "neon"
-                ? "Read-only reporting connection"
-                : data?.source === "snapshot"
-                ? "Dated preview"
-                : "Connection pending"}
-            </p>
+            <div className="source-note-text">
+              <strong>
+                {data?.source === "neon"
+                  ? "Neon connected"
+                  : data?.source === "snapshot"
+                  ? "SEC data snapshot"
+                  : "Reporting view"}
+              </strong>
+              <p>
+                {data?.source === "neon"
+                  ? "Read-only reporting connection"
+                  : data?.source === "snapshot"
+                  ? "Dated preview"
+                  : "Connection pending"}
+              </p>
+            </div>
           </div>
-          <button className="help-button" onClick={() => setInfo(true)}>
+          <button className="help-button" onClick={() => setInfo(true)} title="About this workspace">
             <CircleHelp size={18} />
-            About this workspace
+            <span className="nav-text">About this workspace</span>
           </button>
           <div className="user">
             <span className="user-avatar">RC</span>
-            <div>
+            <div className="user-text">
               <strong>Rohit Chitale</strong>
               <span>Workspace owner</span>
             </div>
