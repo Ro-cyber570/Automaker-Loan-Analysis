@@ -26,9 +26,49 @@ export type WorkflowHistoryEntry = {
   source?: "dashboard" | "github";
 };
 
-// Server-side in-memory cooldown and fallback history store.
+// Server-side in-memory cooldown, fallback history, and status cache.
 const activeDispatches = new Map<string, { request_id: string; started_at: number }>();
 let memoryHistory: WorkflowHistoryEntry[] = [];
+let cachedActionsStatus: {
+  fetchedAt: number;
+  status: string;
+  description: string;
+} | null = null;
+
+export async function getGithubActionsServiceStatus(): Promise<{
+  status: string;
+  description: string;
+}> {
+  if (cachedActionsStatus && Date.now() - cachedActionsStatus.fetchedAt < 120_000) {
+    return {
+      status: cachedActionsStatus.status,
+      description: cachedActionsStatus.description,
+    };
+  }
+  try {
+    const res = await fetch("https://www.githubstatus.com/api/v2/summary.json", {
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        status?: { description?: string };
+        components?: Array<{ name?: string; status?: string }>;
+      };
+      const actions = data.components?.find(
+        (c) => (c.name || "").toLowerCase() === "actions"
+      );
+      const result = {
+        status: actions?.status || "unknown",
+        description: data.status?.description || "GitHub Actions",
+      };
+      cachedActionsStatus = { fetchedAt: Date.now(), ...result };
+      return result;
+    }
+  } catch {
+    // Ignore status probe failure
+  }
+  return { status: "unknown", description: "Status unavailable" };
+}
 
 function githubConfig() {
   const token = process.env.GH_TOKEN?.trim();
@@ -200,9 +240,12 @@ export async function findRunByRequestId(requestId: string) {
 export async function listWorkflowHistory(): Promise<{
   runs: WorkflowHistoryEntry[];
   activeRun: WorkflowHistoryEntry | null;
+  latestRun: WorkflowHistoryEntry | null;
+  actionsStatus: { status: string; description: string };
 }> {
   const local = await readLocalHistory();
   let ghRuns: GithubRunItem[] = [];
+  const actionsStatusPromise = getGithubActionsServiceStatus();
   try {
     const res = await githubFetch(
       `/actions/runs?branch=${BRANCH}&event=workflow_dispatch&per_page=25`
@@ -266,5 +309,7 @@ export async function listWorkflowHistory(): Promise<{
   const runs = merged.slice(0, 20);
   const activeRun =
     runs.find((r) => r.status && r.status !== "completed") || null;
-  return { runs, activeRun };
+  const latestRun = runs[0] || null;
+  const actionsStatus = await actionsStatusPromise;
+  return { runs, activeRun, latestRun, actionsStatus };
 }

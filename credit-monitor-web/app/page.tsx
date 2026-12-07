@@ -148,6 +148,10 @@ export default function Home() {
     [ingestError, setIngestError] = useState(""),
     [historyOpen, setHistoryOpen] = useState(false),
     [historyLoading, setHistoryLoading] = useState(false),
+    [actionsStatus, setActionsStatus] = useState<{
+      status: string;
+      description: string;
+    } | null>(null),
     [workflowHistory, setWorkflowHistory] = useState<
       Array<{
         request_id: string;
@@ -168,6 +172,8 @@ export default function Home() {
     [activeJob, setActiveJob] = useState<{
       request_id: string;
       label: string;
+      kind?: "company" | "sector";
+      params?: Record<string, string | number>;
       status: string;
       conclusion: string | null;
       html_url: string | null;
@@ -212,14 +218,47 @@ export default function Home() {
       const payload = await res.json();
       const runs = Array.isArray(payload.runs) ? payload.runs : [];
       setWorkflowHistory(runs);
+      if (payload.actionsStatus) setActionsStatus(payload.actionsStatus);
       if (payload.activeRun) {
         setActiveJob({
           request_id: payload.activeRun.request_id,
           label: payload.activeRun.label,
+          kind: payload.activeRun.kind,
+          params: payload.activeRun.params,
           status: payload.activeRun.status || "queued",
           conclusion: payload.activeRun.conclusion ?? null,
           html_url: payload.activeRun.html_url ?? null,
         });
+      } else if (
+        payload.latestRun &&
+        payload.latestRun.status === "completed" &&
+        payload.latestRun.conclusion &&
+        payload.latestRun.conclusion !== "success"
+      ) {
+        const ageMs = Date.now() - Date.parse(payload.latestRun.dispatched_at || "");
+        let dismissed = "";
+        try {
+          dismissed = localStorage.getItem("creditscope-dismissed-run") || "";
+        } catch {}
+        if (
+          Number.isFinite(ageMs) &&
+          ageMs < 30 * 60 * 1000 &&
+          dismissed !== payload.latestRun.request_id
+        ) {
+          setActiveJob((prev) =>
+            prev && prev.status !== "completed"
+              ? prev
+              : {
+                  request_id: payload.latestRun.request_id,
+                  label: payload.latestRun.label,
+                  kind: payload.latestRun.kind,
+                  params: payload.latestRun.params,
+                  status: "completed",
+                  conclusion: payload.latestRun.conclusion,
+                  html_url: payload.latestRun.html_url ?? null,
+                }
+          );
+        }
       }
     } catch {
       // Ignore transient polling errors
@@ -349,9 +388,15 @@ export default function Home() {
                   }
                 : null
             );
-            if (match.status === "completed" && match.conclusion === "success") {
-              setToast(`${activeJob.label} completed. Refreshing dataset.`);
-              readData();
+            if (match.status === "completed") {
+              if (match.conclusion === "success") {
+                setToast(`${activeJob.label} completed. Refreshing dataset.`);
+                readData();
+              } else {
+                setToast(
+                  `${activeJob.label} failed (${(match.conclusion || "error").replace("_", " ")}).`
+                );
+              }
             }
           }
           return;
@@ -368,6 +413,10 @@ export default function Home() {
           if (job.conclusion === "success") {
             setToast(`${activeJob.label} completed. Refreshing dataset.`);
             readData();
+          } else {
+            setToast(
+              `${activeJob.label} failed (${(job.conclusion || "error").replace("_", " ")}).`
+            );
           }
         }
       } catch {}
@@ -1044,21 +1093,72 @@ export default function Home() {
             <span>USD millions unless stated otherwise</span>
           </div>
           {activeJob && (
-            <div className="job-banner" role="status">
+            <div
+              className={
+                "job-banner " +
+                (activeJob.status === "completed"
+                  ? activeJob.conclusion === "success"
+                    ? "is-success"
+                    : "is-error"
+                  : "")
+              }
+              role="status"
+            >
               <div className="job-banner-left">
                 {activeJob.status !== "completed" ? (
                   <LoaderCircle className="spin" size={16} />
                 ) : activeJob.conclusion === "success" ? (
-                  <CircleCheck size={16} />
+                  <CircleCheck size={16} color="#1c5b4a" />
                 ) : (
-                  <TriangleAlert size={16} />
+                  <TriangleAlert size={16} color="#9e2a2b" />
                 )}
                 <span>
-                  <strong>{activeJob.label}</strong> · {activeJob.status}
-                  {activeJob.conclusion ? ` (${activeJob.conclusion})` : ""}
+                  <strong>{activeJob.label}</strong> ·{" "}
+                  {activeJob.status.replace("_", " ")}
+                  {activeJob.conclusion
+                    ? ` (${activeJob.conclusion.replace("_", " ")})`
+                    : ""}
+                  {activeJob.status === "completed" &&
+                    activeJob.conclusion &&
+                    activeJob.conclusion !== "success" && (
+                      <> — transient GitHub Actions error or failed run; retry or check GitHub Status.</>
+                    )}
                 </span>
               </div>
               <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                {activeJob.status === "completed" &&
+                  activeJob.conclusion !== "success" &&
+                  activeJob.kind &&
+                  activeJob.params &&
+                  Object.keys(activeJob.params).length > 0 && (
+                    <button
+                      type="button"
+                      className="button button-white"
+                      style={{ padding: "4px 10px", fontSize: 12 }}
+                      onClick={() =>
+                        rerunWorkflowEntry({
+                          kind: activeJob.kind!,
+                          label: activeJob.label,
+                          params: activeJob.params!,
+                        })
+                      }
+                    >
+                      <RefreshCw size={12} />
+                      Retry
+                    </button>
+                  )}
+                {activeJob.status === "completed" &&
+                  activeJob.conclusion !== "success" && (
+                    <a
+                      className="source-link"
+                      href="https://www.githubstatus.com/"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      GitHub Status
+                      <ExternalLink size={13} />
+                    </a>
+                  )}
                 <button
                   type="button"
                   className="source-link"
@@ -1083,7 +1183,15 @@ export default function Home() {
                 )}
                 <button
                   className="icon-button"
-                  onClick={() => setActiveJob(null)}
+                  onClick={() => {
+                    try {
+                      localStorage.setItem(
+                        "creditscope-dismissed-run",
+                        activeJob.request_id
+                      );
+                    } catch {}
+                    setActiveJob(null);
+                  }}
                   aria-label="Dismiss job status"
                 >
                   <X size={16} />
@@ -2240,10 +2348,29 @@ export default function Home() {
           close={() => setHistoryOpen(false)}
           wide
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <span style={{ fontSize: 12, color: "var(--muted)" }}>
-              Live status from GitHub Actions + saved trigger parameters
-            </span>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <a
+                href="https://www.githubstatus.com/"
+                target="_blank"
+                rel="noreferrer"
+                className={
+                  "status-pill " +
+                  (actionsStatus?.status === "operational"
+                    ? "ok"
+                    : actionsStatus?.status === "unknown" || !actionsStatus
+                    ? "queued"
+                    : "fail")
+                }
+                style={{ textDecoration: "none" }}
+                title="Live status from githubstatus.com"
+              >
+                GitHub Actions: {(actionsStatus?.status || "checking").replace("_", " ")}
+              </a>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                Live runs + saved parameters
+              </span>
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 type="button"

@@ -1107,3 +1107,11 @@ th {
   background: #fde8e8;
   color: #9e2a2b;
 }
+.job-banner.is-error {
+  border-color: #f1b8b8;
+  background: #fff6f6;
+}
+.job-banner.is-success {
+  border-color: #bfe0cd;
+  background: #f4fbf7;
+}
