@@ -635,9 +635,25 @@ main {
 }
 .line-chart-container {
   height: 275px;
+  position: relative;
 }
 .line-chart-container.with-brush {
   height: 305px;
+}
+.line-chart-container.is-pannable {
+  cursor: grab;
+  user-select: none;
+}
+.line-chart-container.is-panning {
+  cursor: grabbing;
+  user-select: none;
+}
+.line-chart-container *:focus {
+  outline: none;
+}
+.zoom-controls button.active {
+  background: #e4f0ea;
+  color: #17654e;
 }
 .zoom-controls {
   display: inline-flex;

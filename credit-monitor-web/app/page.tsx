@@ -30,6 +30,7 @@ import {
   ExternalLink,
   FileCheck2,
   FileText,
+  Hand,
   Layers3,
   LayoutDashboard,
   ListFilter,
@@ -203,6 +204,10 @@ export default function Home() {
   const [metric, setMetric] = useState<Metric>("cash_usd_m"),
     [showAllChart, setShowAllChart] = useState(true),
     [yZoom, setYZoom] = useState<number>(1),
+    [yPanRatio, setYPanRatio] = useState<number>(0),
+    [panMode, setPanMode] = useState(false),
+    [isPanning, setIsPanning] = useState(false),
+    [xRange, setXRange] = useState<[number, number] | null>(null),
     [showTimeBrush, setShowTimeBrush] = useState(false),
     [focusedSeries, setFocusedSeries] = useState<string | null>(null),
     [railTooltip, setRailTooltip] = useState<{ label: string; top: number } | null>(null),
@@ -210,6 +215,14 @@ export default function Home() {
     [sort, setSort] = useState("review"),
     [toast, setToast] = useState("");
   const pickerRef = useRef<HTMLDivElement>(null);
+  const panDragRef = useRef<{
+    startX: number;
+    startY: number;
+    startPanRatio: number;
+    startXRange: [number, number] | null;
+    height: number;
+    width: number;
+  } | null>(null);
   async function readData() {
     setLoading(true);
     setData(null);
@@ -564,7 +577,7 @@ export default function Home() {
   );
   const chartCompanies = showAllChart ? availableChartCompanies : availableChartCompanies.slice(0, 8);
   const missingChartCompanies = latest.length - availableChartCompanies.length;
-  const { yDomain, yTickMax } = useMemo(() => {
+  const { yDomain, yTickMax, yTickMin } = useMemo(() => {
     const ciks = focusedSeries
       ? chartCompanies.filter((c) => c.cik === focusedSeries).map((c) => c.cik)
       : chartCompanies.map((c) => c.cik);
@@ -586,15 +599,67 @@ export default function Home() {
       return {
         yDomain: ["auto", "auto"] as [string | number, string | number],
         yTickMax: maxV,
+        yTickMin: minV,
       };
     }
-    const ceiling = maxV > 0 ? maxV / yZoom : 100 / yZoom;
-    const floor = minV < 0 ? minV / yZoom : 0;
+    const baseMin = minV < 0 ? minV : 0;
+    const baseMax = maxV > 0 ? maxV : 100;
+    const fullSpan = Math.max(1e-6, baseMax - baseMin);
+    const visibleSpan = fullSpan / yZoom;
+    const maxPan = Math.max(0, fullSpan - visibleSpan);
+    const clampedRatio = Math.max(0, Math.min(1, yPanRatio));
+    const floor = baseMin + clampedRatio * maxPan;
+    const ceiling = floor + visibleSpan;
     return {
       yDomain: [floor, ceiling] as [number, number],
       yTickMax: ceiling,
+      yTickMin: floor,
     };
-  }, [chartData, chartCompanies, yZoom, focusedSeries]);
+  }, [chartData, chartCompanies, yZoom, yPanRatio, focusedSeries]);
+  const isPannable = yZoom > 1 || panMode || (xRange != null && chartData.length > 2);
+  const startChartPan = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isPannable || e.button !== 0) return;
+    // Do not hijack Brush slider handles at the bottom when Time zoom is active
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".recharts-brush")) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    panDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      startPanRatio: yPanRatio,
+      startXRange: xRange,
+      height: Math.max(120, rect.height),
+      width: Math.max(200, rect.width),
+    };
+    setIsPanning(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const moveChartPan = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag) return;
+    if (yZoom > 1) {
+      const deltaY = e.clientY - drag.startY;
+      // Dragging down pulls upper values into view; dragging up moves back toward bottom
+      const ratioDelta = deltaY / drag.height;
+      setYPanRatio(Math.max(0, Math.min(1, drag.startPanRatio + ratioDelta)));
+    }
+    if (drag.startXRange && chartData.length > 1) {
+      const [s0, e0] = drag.startXRange;
+      const win = e0 - s0;
+      const maxStart = Math.max(0, chartData.length - 1 - win);
+      const deltaIdx = Math.round(((drag.startX - e.clientX) / drag.width) * win);
+      const nextStart = Math.max(0, Math.min(maxStart, s0 + deltaIdx));
+      setXRange([nextStart, nextStart + win]);
+    }
+  };
+  const endChartPan = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!panDragRef.current) return;
+    panDragRef.current = null;
+    setIsPanning(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+  };
   const flowData = useMemo(() => {
     const grouped = new Map<string, Row[]>();
     for (const r of rows) {
@@ -1525,6 +1590,23 @@ export default function Home() {
                           <div className="zoom-controls" role="group" aria-label="Chart Y-axis zoom">
                             <button
                               type="button"
+                              className={panMode ? "active" : ""}
+                              onClick={() => {
+                                setPanMode((p) => {
+                                  const next = !p;
+                                  if (next && yZoom <= 1) setYZoom(2);
+                                  return next;
+                                });
+                              }}
+                              disabled={chartCompanies.length === 0}
+                              title="Hand tool — click and drag the chart to pan"
+                              aria-label="Toggle hand pan tool"
+                              aria-pressed={panMode}
+                            >
+                              <Hand size={14} />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => setYZoom((z) => Math.min(16, z * 2))}
                               disabled={yZoom >= 16 || chartCompanies.length === 0}
                               title="Zoom in vertically to separate clustered lower values"
@@ -1534,21 +1616,32 @@ export default function Home() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setYZoom((z) => Math.max(1, z / 2))}
+                              onClick={() =>
+                                setYZoom((z) => {
+                                  const next = Math.max(1, z / 2);
+                                  if (next <= 1) setYPanRatio(0);
+                                  return next;
+                                })
+                              }
                               disabled={yZoom <= 1}
                               title="Zoom out vertically"
                               aria-label="Zoom out vertically"
                             >
                               <ZoomOut size={14} />
                             </button>
-                            {yZoom > 1 && (
+                            {(yZoom > 1 || xRange != null) && (
                               <>
                                 <span className="zoom-badge">{yZoom}×</span>
                                 <button
                                   type="button"
-                                  onClick={() => setYZoom(1)}
-                                  title="Reset vertical zoom"
-                                  aria-label="Reset vertical zoom"
+                                  onClick={() => {
+                                    setYZoom(1);
+                                    setYPanRatio(0);
+                                    setXRange(null);
+                                    setPanMode(false);
+                                  }}
+                                  title="Reset chart zoom and pan"
+                                  aria-label="Reset chart zoom"
                                 >
                                   <RotateCcw size={13} />
                                 </button>
@@ -1570,6 +1663,7 @@ export default function Home() {
                             onChange={(e) => {
                               setMetric(e.target.value as Metric);
                               setYZoom(1);
+                              setYPanRatio(0);
                             }}
                           >
                             {Object.entries(metricLabels).map(
@@ -1588,7 +1682,7 @@ export default function Home() {
                         {metric === "cash_to_current_debt"
                           ? "Cash / current debt (×)"
                           : "USD billions"}
-                        {yZoom > 1 && ` · Y-zoom ${yZoom}× (values above ceiling clipped)`}
+                        {yZoom > 1 && ` · Y-zoom ${yZoom}× (drag chart to pan)`}
                         {focusedSeries && (
                           <>
                             {" · Focused: "}
@@ -1598,7 +1692,18 @@ export default function Home() {
                           </>
                         )}
                       </div>
-                      <div className={"line-chart-container" + (showTimeBrush ? " with-brush" : "")}>
+                      <div
+                        className={
+                          "line-chart-container" +
+                          (showTimeBrush ? " with-brush" : "") +
+                          (isPannable ? " is-pannable" : "") +
+                          (isPanning ? " is-panning" : "")
+                        }
+                        onPointerDown={startChartPan}
+                        onPointerMove={moveChartPan}
+                        onPointerUp={endChartPan}
+                        onPointerCancel={endChartPan}
+                      >
                         {chartCompanies.length === 0 ? (
                           <ChartEmpty title="No reported values for this metric"
                             detail="Choose another metric or company. Filing notes are available in Data quality." />
@@ -1635,7 +1740,7 @@ export default function Home() {
                                 if (metric === "cash_to_current_debt") {
                                   return yTickMax > 0 && yTickMax < 5 ? n.toFixed(1) : String(Math.round(n * 10) / 10);
                                 }
-                                if (yZoom > 1 && yTickMax < 5000) {
+                                if (yZoom > 1 && yTickMax - yTickMin < 6000) {
                                   return Math.abs(n) < 1000
                                     ? "$" + Math.round(n) + "M"
                                     : "$" + (n / 1000).toFixed(1) + "B";
@@ -1682,6 +1787,16 @@ export default function Home() {
                                 stroke="#2c7e68"
                                 fill="#f4f7f4"
                                 travellerWidth={8}
+                                startIndex={xRange?.[0]}
+                                endIndex={xRange?.[1]}
+                                onChange={(range) => {
+                                  if (
+                                    typeof range?.startIndex === "number" &&
+                                    typeof range?.endIndex === "number"
+                                  ) {
+                                    setXRange([range.startIndex, range.endIndex]);
+                                  }
+                                }}
                               />
                             )}
                           </LineChart>
