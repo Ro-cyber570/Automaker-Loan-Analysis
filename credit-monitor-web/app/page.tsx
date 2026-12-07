@@ -30,7 +30,6 @@ import {
   ExternalLink,
   FileCheck2,
   FileText,
-  Hand,
   Layers3,
   LayoutDashboard,
   ListFilter,
@@ -205,7 +204,6 @@ export default function Home() {
     [showAllChart, setShowAllChart] = useState(true),
     [yZoom, setYZoom] = useState<number>(1),
     [yPanRatio, setYPanRatio] = useState<number>(0),
-    [panMode, setPanMode] = useState(false),
     [isPanning, setIsPanning] = useState(false),
     [xRange, setXRange] = useState<[number, number] | null>(null),
     [showTimeBrush, setShowTimeBrush] = useState(false),
@@ -616,7 +614,7 @@ export default function Home() {
       yTickMin: floor,
     };
   }, [chartData, chartCompanies, yZoom, yPanRatio, focusedSeries]);
-  const isPannable = yZoom > 1 || panMode || (xRange != null && chartData.length > 2);
+  const isPannable = yZoom > 1 || (xRange != null && chartData.length > 2);
   const startChartPan = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isPannable || e.button !== 0) return;
     // Do not hijack Brush slider handles at the bottom when Time zoom is active
@@ -1590,23 +1588,6 @@ export default function Home() {
                           <div className="zoom-controls" role="group" aria-label="Chart Y-axis zoom">
                             <button
                               type="button"
-                              className={panMode ? "active" : ""}
-                              onClick={() => {
-                                setPanMode((p) => {
-                                  const next = !p;
-                                  if (next && yZoom <= 1) setYZoom(2);
-                                  return next;
-                                });
-                              }}
-                              disabled={chartCompanies.length === 0}
-                              title="Hand tool — click and drag the chart to pan"
-                              aria-label="Toggle hand pan tool"
-                              aria-pressed={panMode}
-                            >
-                              <Hand size={14} />
-                            </button>
-                            <button
-                              type="button"
                               onClick={() => setYZoom((z) => Math.min(16, z * 2))}
                               disabled={yZoom >= 16 || chartCompanies.length === 0}
                               title="Zoom in vertically to separate clustered lower values"
@@ -1638,7 +1619,6 @@ export default function Home() {
                                     setYZoom(1);
                                     setYPanRatio(0);
                                     setXRange(null);
-                                    setPanMode(false);
                                   }}
                                   title="Reset chart zoom and pan"
                                   aria-label="Reset chart zoom"
@@ -1852,12 +1832,25 @@ export default function Home() {
                           <p>Signals with the reason attached</p>
                         </div>
                         <button
-                          className="icon-button"
+                          type="button"
+                          className="rules-edit-btn"
                           aria-label="Configure screening thresholds"
                           onClick={() => setSettings(true)}
                         >
-                          <SlidersHorizontal size={17} />
+                          <SlidersHorizontal size={14} />
+                          Edit rules
                         </button>
+                      </div>
+                      <div className="rules-strip" aria-label="Active screening rules">
+                        <span className="rule-chip">
+                          Cash YoY decline &ge; {rules.cashDecline}%
+                        </span>
+                        <span className="rule-chip">
+                          Cash / debt &lt; {rules.coverage.toFixed(2)}×
+                        </span>
+                        <span className="rule-chip">
+                          2 consecutive neg. OCF qtrs
+                        </span>
                       </div>
                       <div className="queue-items">
                         {alerts.slice(0, 3).map((a) => (

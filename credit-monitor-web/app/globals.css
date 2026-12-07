@@ -336,9 +336,9 @@ td small {
   display: none;
 }
 main {
-  max-width: 1730px;
+  max-width: 1840px;
   margin: auto;
-  padding: 30px clamp(16px, 3vw, 52px);
+  padding: 32px clamp(20px, 3vw, 48px);
 }
 .page-heading {
   margin-bottom: 24px;
@@ -517,7 +517,7 @@ main {
 .lower-grid,
 .detail-grid {
   display: grid;
-  gap: 14px;
+  gap: 18px;
 }
 .kpi-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -576,12 +576,12 @@ main {
   display: none;
 }
 .dashboard-grid {
-  grid-template-columns: minmax(0, 1.9fr) minmax(230px, 1fr);
-  margin: 15px 0;
+  grid-template-columns: minmax(0, 2.25fr) minmax(280px, 1fr);
+  margin: 18px 0;
 }
 .lower-grid {
-  grid-template-columns: 1.6fr 1fr;
-  margin-top: 15px;
+  grid-template-columns: 1.75fr 1fr;
+  margin-top: 18px;
 }
 .panel {
   overflow: hidden;
@@ -634,11 +634,11 @@ main {
   margin-right: 5px;
 }
 .line-chart-container {
-  height: 275px;
+  height: 340px;
   position: relative;
 }
 .line-chart-container.with-brush {
-  height: 305px;
+  height: 365px;
 }
 .line-chart-container.is-pannable {
   cursor: grab;
@@ -685,7 +685,7 @@ main {
   border-left: 1px solid var(--line);
 }
 .flow-chart {
-  height: 205px;
+  height: 245px;
 }
 .panel-footnote,
 .picker-footer {
@@ -695,6 +695,35 @@ main {
 }
 .attention-icon {
   color: #936020;
+}
+.rules-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 20px 12px;
+}
+.rule-chip {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #f4f7f4;
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.rules-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.rules-edit-btn:hover {
+  background: #f2f6f3;
 }
 .queue-items {
   padding: 0 14px;
