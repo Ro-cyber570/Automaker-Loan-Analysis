@@ -34,8 +34,6 @@ import {
   ListFilter,
   LoaderCircle,
   Menu,
-  Pin,
-  PinOff,
   Plus,
   RefreshCw,
   Search,
@@ -195,8 +193,7 @@ export default function Home() {
     [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<Metric>("cash_usd_m"),
     [showAllChart, setShowAllChart] = useState(true),
-    [sidebarHovered, setSidebarHovered] = useState(false),
-    [sidebarPinned, setSidebarPinned] = useState(false),
+    [railTooltip, setRailTooltip] = useState<{ label: string; top: number } | null>(null),
     [rules, setRules] = useState<Rules>({ cashDecline: 20, coverage: 1 }),
     [sort, setSort] = useState("review"),
     [toast, setToast] = useState("");
@@ -752,34 +749,36 @@ export default function Home() {
     setView(v);
     setMobile(false);
   };
-  const sidebarExpanded = sidebarPinned || sidebarHovered;
+  const showTip = (label: string) => (e: React.MouseEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setRailTooltip({ label, top: rect.top + rect.height / 2 });
+  };
+  const hideTip = () => setRailTooltip(null);
   return (
-    <div className={"app-shell" + (sidebarExpanded ? " sidebar-expanded" : "")}>
+    <div className="app-shell">
       <aside
         className={"sidebar " + (mobile ? "is-open" : "")}
-        onMouseEnter={() => setSidebarHovered(true)}
-        onMouseLeave={() => setSidebarHovered(false)}
+        onMouseLeave={hideTip}
       >
-        <div className="sidebar-header">
-          <a className="brand" href="/">
-            <span className="brand-mark">
-              <Layers3 size={23} />
-            </span>
-            <span className="brand-text">
-              Credit<span className="brand-light">Scope</span>
-            </span>
-          </a>
-          <button
-            type="button"
-            className={"sidebar-pin" + (sidebarPinned ? " active" : "")}
-            onClick={() => setSidebarPinned((p) => !p)}
-            title={sidebarPinned ? "Unpin sidebar (hover to expand)" : "Pin sidebar open"}
-            aria-label={sidebarPinned ? "Unpin sidebar" : "Pin sidebar open"}
-          >
-            {sidebarPinned ? <PinOff size={15} /> : <Pin size={15} />}
-          </button>
-        </div>
-        <div className="workspace">
+        <a
+          className="brand"
+          href="/"
+          onMouseEnter={showTip("CreditScope — Reset view")}
+          onMouseLeave={hideTip}
+          aria-label="CreditScope home"
+        >
+          <span className="brand-mark">
+            <Layers3 size={23} />
+          </span>
+          <span className="brand-text">
+            Credit<span className="brand-light">Scope</span>
+          </span>
+        </a>
+        <div
+          className="workspace"
+          onMouseEnter={showTip("Research workspace · Company financial monitor")}
+          onMouseLeave={hideTip}
+        >
           <div className="workspace-avatar">RC</div>
           <div className="workspace-text">
             <strong>Research workspace</strong>
@@ -792,7 +791,9 @@ export default function Home() {
           <button
             className={view === "overview" ? "active" : ""}
             onClick={() => navigate("overview")}
-            title="Overview"
+            onMouseEnter={showTip("Overview — Liquidity charts & alerts")}
+            onMouseLeave={hideTip}
+            aria-label="Overview"
           >
             <LayoutDashboard size={19} />
             <span className="nav-text">Overview</span>
@@ -800,7 +801,9 @@ export default function Home() {
           <button
             className={view === "companies" ? "active" : ""}
             onClick={() => navigate("companies")}
-            title="Companies"
+            onMouseEnter={showTip(`Companies (${directory.length || 0} loaded)`)}
+            onMouseLeave={hideTip}
+            aria-label="Companies"
           >
             <Building2 size={19} />
             <span className="nav-text">Companies</span>
@@ -809,7 +812,13 @@ export default function Home() {
           <button
             className={view === "quality" ? "active" : ""}
             onClick={() => navigate("quality")}
-            title="Data quality"
+            onMouseEnter={showTip(
+              reviewRows.length > 0
+                ? `Data quality (${reviewRows.length} rows under review)`
+                : "Data quality — Mapping review"
+            )}
+            onMouseLeave={hideTip}
+            aria-label="Data quality"
           >
             <ShieldCheck size={19} />
             <span className="nav-text">Data quality</span>
@@ -820,7 +829,9 @@ export default function Home() {
           <button
             className={view === "sources" ? "active" : ""}
             onClick={() => navigate("sources")}
-            title="Filing sources"
+            onMouseEnter={showTip("Filing sources — SEC EDGAR register")}
+            onMouseLeave={hideTip}
+            aria-label="Filing sources"
           >
             <FileText size={19} />
             <span className="nav-text">Filing sources</span>
@@ -833,7 +844,13 @@ export default function Home() {
               setHistoryOpen(true);
               refreshWorkflowHistory(true);
             }}
-            title="Pipeline runs"
+            onMouseEnter={showTip(
+              activeJob && activeJob.status !== "completed"
+                ? `Pipeline runs (Live: ${activeJob.status.replace("_", " ")})`
+                : `Pipeline runs & trigger history (${workflowHistory.length})`
+            )}
+            onMouseLeave={hideTip}
+            aria-label="Pipeline runs"
           >
             <RefreshCw
               size={19}
@@ -846,13 +863,28 @@ export default function Home() {
               <span className="nav-count">{workflowHistory.length}</span>
             ) : null}
           </button>
-          <button onClick={() => setInfo(true)} title="Power BI & connection">
+          <button
+            onClick={() => setInfo(true)}
+            onMouseEnter={showTip("Power BI & Neon connection details")}
+            onMouseLeave={hideTip}
+            aria-label="Power BI & connection"
+          >
             <ChartColumn size={19} />
             <span className="nav-text">Power BI & connection</span>
           </button>
         </nav>
         <div className="sidebar-bottom">
-          <div className="source-note" title={data?.source === "neon" ? "Neon connected" : "Reporting view"}>
+          <div
+            className="source-note"
+            onMouseEnter={showTip(
+              data?.source === "neon"
+                ? "Neon connected (read-only reporting)"
+                : data?.source === "snapshot"
+                ? "SEC data snapshot preview"
+                : "Reporting view"
+            )}
+            onMouseLeave={hideTip}
+          >
             <div className="source-icon">
               <Database size={17} />
             </div>
@@ -873,11 +905,21 @@ export default function Home() {
               </p>
             </div>
           </div>
-          <button className="help-button" onClick={() => setInfo(true)} title="About this workspace">
+          <button
+            className="help-button"
+            onClick={() => setInfo(true)}
+            onMouseEnter={showTip("About this workspace")}
+            onMouseLeave={hideTip}
+            aria-label="About this workspace"
+          >
             <CircleHelp size={18} />
             <span className="nav-text">About this workspace</span>
           </button>
-          <div className="user">
+          <div
+            className="user"
+            onMouseEnter={showTip("Rohit Chitale · Workspace owner")}
+            onMouseLeave={hideTip}
+          >
             <span className="user-avatar">RC</span>
             <div className="user-text">
               <strong>Rohit Chitale</strong>
@@ -886,6 +928,15 @@ export default function Home() {
           </div>
         </div>
       </aside>
+      {railTooltip && (
+        <div
+          className="rail-tooltip"
+          style={{ top: railTooltip.top }}
+          role="tooltip"
+        >
+          {railTooltip.label}
+        </div>
+      )}
       {mobile && (
         <div className="mobile-scrim" onClick={() => setMobile(false)} />
       )}

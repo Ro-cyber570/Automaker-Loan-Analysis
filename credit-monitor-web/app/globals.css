@@ -75,31 +75,22 @@ h3 {
   background: #143b34;
   color: #eaf5ec;
   z-index: 6;
-  transition: width 180ms ease, padding 180ms ease;
 }
-.app-shell.sidebar-expanded .sidebar {
-  width: 222px;
-  padding: 25px 16px 14px;
-}
-.sidebar-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-.sidebar-pin {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  color: #b5c9c0;
-  flex-shrink: 0;
-}
-.sidebar-pin:hover,
-.sidebar-pin.active {
-  background: #2d584b;
-  color: #ffffff;
+.rail-tooltip {
+  position: fixed;
+  left: 76px;
+  transform: translateY(-50%);
+  background: #102b26;
+  color: #f3f7f4;
+  border: 1px solid #355e53;
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(10, 31, 27, 0.25);
+  z-index: 40;
 }
 .brand,
 .workspace,
@@ -254,41 +245,36 @@ td small,
 .main-shell {
   margin-left: 68px;
   min-width: 0;
-  transition: margin-left 180ms ease;
 }
-.app-shell.sidebar-expanded .main-shell {
-  margin-left: 222px;
-}
-.app-shell:not(.sidebar-expanded) .brand {
+.brand {
   justify-content: center;
   padding: 0;
   width: 100%;
 }
-.app-shell:not(.sidebar-expanded) .brand-text,
-.app-shell:not(.sidebar-expanded) .sidebar-pin,
-.app-shell:not(.sidebar-expanded) .workspace-text,
-.app-shell:not(.sidebar-expanded) .workspace-chevron,
-.app-shell:not(.sidebar-expanded) .nav-label,
-.app-shell:not(.sidebar-expanded) .nav-text,
-.app-shell:not(.sidebar-expanded) .nav-count,
-.app-shell:not(.sidebar-expanded) .source-note-text,
-.app-shell:not(.sidebar-expanded) .user-text {
+.brand-text,
+.workspace-text,
+.workspace-chevron,
+.nav-label,
+.nav-text,
+.nav-count,
+.source-note-text,
+.user-text {
   display: none;
 }
-.app-shell:not(.sidebar-expanded) .workspace,
-.app-shell:not(.sidebar-expanded) .user,
-.app-shell:not(.sidebar-expanded) .sidebar nav button,
-.app-shell:not(.sidebar-expanded) .sidebar nav a,
-.app-shell:not(.sidebar-expanded) .help-button {
+.workspace,
+.user,
+.sidebar nav button,
+.sidebar nav a,
+.help-button {
   justify-content: center;
   padding-inline: 0;
 }
-.app-shell:not(.sidebar-expanded) .source-note {
+.source-note {
   display: grid;
   place-items: center;
   padding: 10px 0;
 }
-.app-shell:not(.sidebar-expanded) .source-icon {
+.source-icon {
   float: none;
 }
 .topbar,
@@ -852,12 +838,6 @@ th {
   white-space: nowrap;
 }
 @media (max-width: 1150px) {
-  .app-shell.sidebar-expanded .sidebar {
-    width: 195px;
-  }
-  .app-shell.sidebar-expanded .main-shell {
-    margin-left: 195px;
-  }
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -878,34 +858,36 @@ th {
   .sidebar.is-open {
     transform: none;
   }
-  .main-shell,
-  .app-shell.sidebar-expanded .main-shell {
+  .main-shell {
     margin-left: 0;
   }
-  .app-shell:not(.sidebar-expanded) .brand-text,
-  .app-shell:not(.sidebar-expanded) .workspace-text,
-  .app-shell:not(.sidebar-expanded) .workspace-chevron,
-  .app-shell:not(.sidebar-expanded) .nav-label,
-  .app-shell:not(.sidebar-expanded) .nav-text,
-  .app-shell:not(.sidebar-expanded) .nav-count,
-  .app-shell:not(.sidebar-expanded) .source-note-text,
-  .app-shell:not(.sidebar-expanded) .user-text {
+  .rail-tooltip {
+    display: none;
+  }
+  .brand-text,
+  .workspace-text,
+  .workspace-chevron,
+  .nav-label,
+  .nav-text,
+  .nav-count,
+  .source-note-text,
+  .user-text {
     display: initial;
   }
-  .app-shell:not(.sidebar-expanded) .brand,
-  .app-shell:not(.sidebar-expanded) .workspace,
-  .app-shell:not(.sidebar-expanded) .user,
-  .app-shell:not(.sidebar-expanded) .sidebar nav button,
-  .app-shell:not(.sidebar-expanded) .sidebar nav a,
-  .app-shell:not(.sidebar-expanded) .help-button {
+  .brand,
+  .workspace,
+  .user,
+  .sidebar nav button,
+  .sidebar nav a,
+  .help-button {
     justify-content: flex-start;
     padding-inline: 10px;
   }
-  .app-shell:not(.sidebar-expanded) .source-note {
+  .source-note {
     display: block;
     padding: 12px;
   }
-  .app-shell:not(.sidebar-expanded) .source-icon {
+  .source-icon {
     float: right;
   }
   .mobile-menu {
