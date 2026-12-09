@@ -106,7 +106,7 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
                     <Tooltip formatter={(value) => [money(Number(value)), "Projected ending cash"]} />
                     <Bar dataKey="closingCash" name="Projected ending cash" isAnimationActive={false}>
                       {chart.map((item) => <Cell key={item.cik} cursor="pointer" onClick={() => setSelectedCik(item.cik)}
-                        fill={item.closingCash < 0 ? "var(--text-red, #b44339)" : "var(--green)"} />)}
+                        fill={item.closingCash < 0 ? "var(--text-red, #b44339)" : "var(--chart-primary)"} />)}
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>

@@ -668,21 +668,21 @@ export function buildDashboardReportHtml(params: {
   <meta charset="utf-8" />
   <title>Filing to Funding Financial Monitor Report (FY ${start}–${end})</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #19352e; background: #f5f7f6; margin: 0; padding: 28px; }
-    .wrap { max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #dce5df; border-radius: 10px; padding: 28px; }
-    .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid #dce5df; padding-bottom: 16px; margin-bottom: 20px; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #202943; background: #f2f4fa; margin: 0; padding: 28px; }
+    .wrap { max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #d5dceb; border-radius: 10px; padding: 28px; }
+    .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid #d5dceb; padding-bottom: 16px; margin-bottom: 20px; }
     h1 { margin: 0 0 4px; font-size: 26px; }
-    .meta { color: #526761; font-size: 13px; }
-    .print-btn { background: #17654e; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
+    .meta { color: #505d78; font-size: 13px; }
+    .print-btn { background: #334db4; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
     .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
-    .kpi { border: 1px solid #dce5df; border-radius: 8px; padding: 12px 14px; background: #fafcfb; }
-    .kpi span { display: block; font-size: 11px; color: #526761; text-transform: uppercase; letter-spacing: .04em; }
+    .kpi { border: 1px solid #d5dceb; border-radius: 8px; padding: 12px 14px; background: #fcfcff; }
+    .kpi span { display: block; font-size: 11px; color: #505d78; text-transform: uppercase; letter-spacing: .04em; }
     .kpi strong { font-size: 22px; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-    th, td { border-bottom: 1px solid #e5ece8; padding: 9px 8px; text-align: left; vertical-align: top; }
-    th { font-size: 11px; text-transform: uppercase; color: #526761; letter-spacing: .04em; background: #f4f7f4; }
+    th, td { border-bottom: 1px solid #e1e6f2; padding: 9px 8px; text-align: left; vertical-align: top; }
+    th { font-size: 11px; text-transform: uppercase; color: #505d78; letter-spacing: .04em; background: #eef1f8; }
     .num { text-align: right; font-variant-numeric: tabular-nums; }
-    small { color: #526761; font-size: 11px; }
+    small { color: #505d78; font-size: 11px; }
     h2 { font-size: 16px; margin: 22px 0 8px; }
     ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
     li { margin-bottom: 4px; }

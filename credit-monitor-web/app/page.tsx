@@ -76,10 +76,10 @@ import {
 } from "../lib/financials";
 import { StressPanel } from "../components/stress-panel";
 const colors = [
-  "#2c7e68",
-  "#6d8cda",
-  "#b582c6",
-  "#dba258",
+  "var(--chart-primary)",
+  "var(--chart-secondary)",
+  "#ad4d5e",
+  "#a87126",
   "#54a7a5",
   "#df8791",
   "#83966a",
@@ -1724,7 +1724,7 @@ export default function Home() {
                               <Brush
                                 dataKey="period"
                                 height={24}
-                                stroke="#2c7e68"
+                                stroke="var(--chart-primary)"
                                 fill="var(--surface-muted, #f4f7f4)"
                                 travellerWidth={8}
                                 startIndex={xRange?.[0]}
@@ -1939,12 +1939,12 @@ export default function Home() {
                             <ReferenceLine y={0} stroke="var(--chart-zero)" />
                             <Bar
                               dataKey="ocf"
-                              fill="#2c7e68"
+                              fill="var(--chart-primary)"
                               radius={[3, 3, 0, 0]}
                             />
                             <Bar
                               dataKey="capex"
-                              fill="#b6d1c7"
+                              fill="var(--chart-secondary)"
                               radius={[3, 3, 0, 0]}
                             />
                           </BarChart>
@@ -1952,11 +1952,11 @@ export default function Home() {
                       </div>
                       <div className="chart-legend flow-legend">
                         <span>
-                          <i style={{ background: "#2c7e68" }} />
+                          <i style={{ background: "var(--chart-primary)" }} />
                           Operating cash flow
                         </span>
                         <span>
-                          <i style={{ background: "#b6d1c7" }} />
+                          <i style={{ background: "var(--chart-secondary)" }} />
                           Capital spending
                         </span>
                       </div>
@@ -2736,7 +2736,7 @@ export default function Home() {
                             </small>
                           </span>
                           <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            {isPicked && <Check size={14} color="var(--text-green, #1c5b4a)" />}
+                            {isPicked && <Check size={14} color="var(--accent)" />}
                           </span>
                         </button>
                       );
