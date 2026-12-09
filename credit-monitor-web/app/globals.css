@@ -527,9 +527,6 @@ main {
 .industry-options input {
   accent-color: var(--primary);
 }
-.ingest-verification {
-  margin-bottom: 12px;
-}
 .picker-search {
   border: 1px solid var(--line);
   border-radius: 6px;

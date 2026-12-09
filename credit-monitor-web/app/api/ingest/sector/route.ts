@@ -1,5 +1,5 @@
 import { dispatchWorkflow } from "../../../../lib/github.server.ts";
-import { captchaRequired, unloadedIndustries, verifyIngestionCaptcha } from "../../../../lib/ingest.server.ts";
+import { unloadedIndustries } from "../../../../lib/ingest.server.ts";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -13,7 +13,6 @@ export async function POST(request: Request) {
     start_year?: number;
     end_year?: number;
     top_n?: number;
-    captcha_token?: string;
   };
   try {
     body = await request.json();
@@ -57,10 +56,9 @@ export async function POST(request: Request) {
     if (!pendingSics.length) {
       return Response.json({ status: "already_available", industries: uniqueSics, message: "The requested industry ranks and fiscal years are already loaded." }, { headers });
     }
-    await verifyIngestionCaptcha(body.captcha_token);
     const skippedSics = uniqueSics.filter((sic) => !pendingSics.includes(sic));
     const industries = pendingSics.join(",");
-    const names = (captchaRequired() || skippedSics.length ? "" : String(body.industry_names || "").trim().slice(0, 160)) || pendingSics.join(", ");
+    const names = (process.env.NODE_ENV === "production" || skippedSics.length ? "" : String(body.industry_names || "").trim().slice(0, 160)) || pendingSics.join(", ");
     const result = await dispatchWorkflow(
       "load-sectors-to-neon.yml",
       "Sector request",

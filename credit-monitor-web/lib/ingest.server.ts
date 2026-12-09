@@ -37,34 +37,3 @@ export async function unloadedIndustries(sics: string[], first: number, last: nu
   const rows = await loadCoverage({ sics, topN }, first, last);
   return sics.filter((sic) => !hasRequestedCoverage(rows, first, last, [sic], topN));
 }
-
-export function captchaRequired() {
-  return process.env.NODE_ENV === "production" || Boolean(process.env.TURNSTILE_SECRET_KEY || process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY);
-}
-
-export async function verifyIngestionCaptcha(token: unknown) {
-  if (!captchaRequired()) return;
-  const secret = process.env.TURNSTILE_SECRET_KEY?.trim();
-  const hostname = process.env.TURNSTILE_HOSTNAME?.trim().toLowerCase();
-  if (!secret || !hostname) throw Object.assign(new Error("Hosted ingestion is unavailable until human verification is configured."), { status: 503 });
-  if (typeof token !== "string" || !token || token.length > 2048) {
-    throw Object.assign(new Error("Complete the human verification and try again."), { status: 403 });
-  }
-  let result: { success?: boolean; action?: string; hostname?: string };
-  try {
-    const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ secret, response: token }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(7000),
-    });
-    if (!response.ok) throw new Error();
-    result = await response.json();
-  } catch {
-    throw Object.assign(new Error("Human verification is temporarily unavailable. Try again."), { status: 503 });
-  }
-  if (!result?.success || result.action !== "ingest" || result.hostname?.toLowerCase() !== hostname) {
-    throw Object.assign(new Error("Human verification expired or failed. Complete a new check and try again."), { status: 403 });
-  }
-}

@@ -1,7 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ScreeningRulesEditor } from "../components/screening-rules-editor";
-import { IngestCaptcha } from "../components/ingest-captcha";
 import {
   Bar,
   BarChart,
@@ -116,8 +115,7 @@ const reviewMetricChecks: Record<string, string> = {
 type View = "overview" | "companies" | "quality" | "sources";
 type CompanyScope = "peers" | "all" | "watchlist";
 const emptyRows: Row[] = [];
-const captchaSiteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
-const localRecheck = process.env.NODE_ENV !== "production" && !captchaSiteKey;
+const localRecheck = process.env.NODE_ENV !== "production";
 const titles = {
   overview: "Financial overview",
   companies: "Company review",
@@ -191,8 +189,6 @@ export default function Home() {
     [ingestTopN, setIngestTopN] = useState(5),
     [ingestSubmitting, setIngestSubmitting] = useState(false),
     [ingestRecheck, setIngestRecheck] = useState(false),
-    [captchaToken, setCaptchaToken] = useState(""),
-    [captchaAttempt, setCaptchaAttempt] = useState(0),
     [ingestError, setIngestError] = useState(""),
     [historyOpen, setHistoryOpen] = useState(false),
     [historyLoading, setHistoryLoading] = useState(false),
@@ -254,7 +250,6 @@ export default function Home() {
   useEffect(() => {
     if (!ingestOpen) {
       setIngestRecheck(false);
-      setCaptchaToken("");
     }
   }, [ingestOpen]);
   const pickerRef = useRef<HTMLDivElement>(null);
@@ -899,7 +894,6 @@ export default function Home() {
                   label: chosenLabel || chosenCik,
                   start_year: ingestStart,
                   end_year: ingestEnd,
-                  captcha_token: captchaToken,
                   recheck: ingestRecheck,
                 }
               : {
@@ -908,7 +902,6 @@ export default function Home() {
                   start_year: ingestStart,
                   end_year: ingestEnd,
                   top_n: ingestTopN,
-                  captcha_token: captchaToken,
                 }
           ),
         }
@@ -937,10 +930,6 @@ export default function Home() {
       setIngestError(err instanceof Error ? err.message : "Dispatch failed.");
     } finally {
       setIngestSubmitting(false);
-      if (captchaToken) {
-        setCaptchaToken("");
-        setCaptchaAttempt((attempt) => attempt + 1);
-      }
     }
   }
   function rerunWorkflowEntry(entry: {
@@ -2830,10 +2819,8 @@ export default function Home() {
                 {ingestRecheck
                   ? "Recheck this company’s filing data even if its quarters are already loaded."
                   : "FilingSignal checks the requested years and ranks first. Requests for missing data are processed in the background."}
-                {captchaSiteKey && " Complete human verification to request missing data."}
               </p>
             </div>
-            {captchaSiteKey && <IngestCaptcha key={captchaAttempt} siteKey={captchaSiteKey} onToken={setCaptchaToken} />}
             {ingestError && (
               <p className="negative" style={{ fontSize: 13 }}>
                 {ingestError}

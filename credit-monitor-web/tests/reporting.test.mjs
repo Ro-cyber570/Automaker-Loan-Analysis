@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import pg from "pg";
 import { GET } from "../app/api/financials/route.ts";
 import { GET as auditGet } from "../app/api/audit/[accession]/route.ts";
 import { GET as sectorsGet } from "../app/api/sectors/route.ts";
 import { GET as pbidsGet } from "../app/api/powerbi/pbids/route.ts";
 import { POST as ingestCompanyPost } from "../app/api/ingest/company/route.ts";
 import { POST as ingestSectorPost } from "../app/api/ingest/sector/route.ts";
-import { hasRequestedCoverage, verifyIngestionCaptcha } from "../lib/ingest.server.ts";
+import { hasRequestedCoverage } from "../lib/ingest.server.ts";
 import { projectCashShortfall } from "../lib/stress.ts";
 import {
   buildDashboardReportHtml,
@@ -122,31 +123,40 @@ test("duplicate requests require every requested quarter, sector and rank", () =
   assert.equal(hasRequestedCoverage(rows, 2025, 2025, ["3711", "2834"], 1), false);
 });
 
-test("hosted ingestion fails closed and checks the CAPTCHA action and hostname", async (t) => {
-  const keys = ["NODE_ENV", "TURNSTILE_SECRET_KEY", "TURNSTILE_HOSTNAME"];
+
+test("production ingestion dispatches without CAPTCHA and retains the active-run guard", async (t) => {
+  const keys = ["NODE_ENV", "GH_TOKEN", "NEON_DATABASE_URL", "SEC_USER_AGENT"];
   const saved = keys.map(key => process.env[key]);
   t.after(() => keys.forEach((key, index) => {
     if (saved[index] === undefined) delete process.env[key];
     else process.env[key] = saved[index];
   }));
   process.env.NODE_ENV = "production";
-  delete process.env.TURNSTILE_SECRET_KEY;
-  await assert.rejects(verifyIngestionCaptcha("token"), { status: 503 });
-  process.env.TURNSTILE_SECRET_KEY = "test-secret";
-  process.env.TURNSTILE_HOSTNAME = "creditscope.example";
-  await assert.rejects(verifyIngestionCaptcha(""), { status: 403 });
-  let claim = { success: true, action: "ingest", hostname: "creditscope.example" };
-  const verification = t.mock.method(globalThis, "fetch", async (url, options) => {
-    assert.equal(url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
-    assert.equal(options.body.get("response"), "token");
-    return Response.json(claim);
+  process.env.GH_TOKEN = "test-token";
+  process.env.NEON_DATABASE_URL = "postgres://example:example@localhost/captcha-removal-test";
+  delete process.env.SEC_USER_AGENT;
+  t.mock.method(pg.Pool.prototype, "query", async () => ({ rows: [] }));
+  const dispatched = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options?.method === "POST") {
+      assert.match(String(url), /\/actions\/workflows\/.*\/dispatches$/);
+      dispatched.push(JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ workflow_runs: [] });
   });
-  await verifyIngestionCaptcha("token");
-  claim = { ...claim, action: "login" };
-  await assert.rejects(verifyIngestionCaptcha("token"), { status: 403 });
-  claim = { ...claim, action: "ingest", hostname: "other.example" };
-  await assert.rejects(verifyIngestionCaptcha("token"), { status: 403 });
-  assert.equal(verification.mock.callCount(), 3);
+  for (const [post, body] of [
+    [ingestCompanyPost, { cik: "123", start_year: 2024, end_year: 2024 }],
+    [ingestSectorPost, { industries: "3711", top_n: 1, start_year: 2024, end_year: 2024 }],
+  ]) {
+    const request = () => new Request("http://localhost/api/ingest", { method: "POST", body: JSON.stringify(body) });
+    const response = await post(request());
+    assert.equal(response.status, 202);
+    assert.equal((await response.json()).status, "queued");
+    assert.equal((await post(request())).status, 429);
+  }
+  assert.equal(dispatched.length, 2);
+  assert.ok(dispatched.every(({ ref, inputs }) => ref === "main" && inputs.start_year === "2024" && inputs.request_id));
 });
 
 test("custom screening uses the exact issuer and quarter, preserves zero, and honors comparisons", () => {
