@@ -95,6 +95,19 @@ test("shortfall uses four consecutive compatible quarters and worsens negative c
   const limited = projectCashShortfall(latest, [incompatible, ...rows.slice(1)], assumptions);
   assert.match(limited.reason, /Compatible.*CapEx/);
   assert.equal(limited.evidence, incompatible);
+  const missing = projectCashShortfall({ ...latest, cash_usd_m: null, current_debt_usd_m: null }, [
+    { ...rows[0], ocf_quarter_usd_m: null, capex_quarter_usd_m: null },
+    { ...rows[1], capex_basis: "capex_productive_assets" },
+    ...rows.slice(2),
+  ], assumptions);
+  assert.equal(missing.issues.length, 5);
+  assert.match(missing.issues[0].reason, /cash and cash equivalents/);
+  assert.match(missing.issues[1].reason, /current debt/);
+  assert.equal(missing.issues[2].evidence.fiscal_quarter, 2);
+  assert.match(missing.issues[2].reason, /operating cash flow/);
+  assert.match(missing.issues[3].reason, /CapEx is missing/);
+  assert.match(missing.issues[4].reason, /different or unverified asset category/);
+  assert.equal(missing.shortfall, undefined);
   assert.match(projectCashShortfall(latest, [{ ...rows[0], data_status: "review" }, ...rows.slice(1)], assumptions).reason, /review/);
 });
 

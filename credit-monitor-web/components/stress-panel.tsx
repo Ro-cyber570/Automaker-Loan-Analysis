@@ -37,7 +37,7 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
   const limited = [];
   for (const row of observations) {
     const result = projectCashShortfall(row, historical?.rows ?? history, assumptions);
-    if (result.reason !== undefined) limited.push({ row, reason: result.reason, evidence: result.evidence });
+    if (result.reason !== undefined) limited.push({ row, issues: result.issues });
     else covered.push({ row, ...result });
   }
   covered.sort((a, b) => b.shortfall - a.shortfall || a.closingCash - b.closingCash || a.row.company.localeCompare(b.row.company));
@@ -174,9 +174,15 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
           {limited.length > 0 && (
             <details open>
               <summary>Coverage-Limited ({limited.length})</summary>
-              <ul>{limited.map(({ row, reason, evidence }) => (
-                <li key={row.cik}>{companyEvidence(row)} {reason}
-                  {evidence && <> <a href={evidence.filing_url} target="_blank" rel="noreferrer">FY{evidence.fiscal_year} Q{evidence.fiscal_quarter} filing</a></>}
+              <ul>{limited.map(({ row, issues }) => (
+                <li key={row.cik}>{companyEvidence(row)}
+                  <ul>{issues.map(({ reason, evidence }, index) => (
+                    <li key={index}>
+                      {evidence && <strong>FY{evidence.fiscal_year} Q{evidence.fiscal_quarter}: </strong>}
+                      {reason}
+                      {evidence && <> <a href={evidence.filing_url} target="_blank" rel="noreferrer">View filing</a></>}
+                    </li>
+                  ))}</ul>
                 </li>
               ))}</ul>
             </details>

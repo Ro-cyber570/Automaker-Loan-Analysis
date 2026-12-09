@@ -575,6 +575,7 @@ export default function Home() {
   );
   const start = startYear ?? years[0] ?? 0;
   const end = endYear ?? years.at(-1) ?? 0;
+  useEffect(() => { setXRange(null); }, [start, end]);
   const coverage = useMemo(() => reportingCoverage(all), [all]);
   const datasetEnd = coverage.last?.period_end;
   const ratioFence = useMemo(() => coverageUpperFence(all, stripCaptive), [all, stripCaptive]);
@@ -1349,9 +1350,15 @@ export default function Home() {
                   type="number"
                   min={2009}
                   max={currentYear}
-                  value={start}
-                  onChange={(e) => {
-                    const y = Number(e.target.value);
+                  key={`start-${start}`}
+                  defaultValue={start}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  onBlur={(e) => {
+                    const y = e.currentTarget.valueAsNumber;
+                    if (!Number.isInteger(y) || y < 2009 || y > currentYear) {
+                      e.currentTarget.value = String(start);
+                      return;
+                    }
                     setStart(y);
                     if (y > end) setEnd(y);
                   }}
@@ -1365,9 +1372,15 @@ export default function Home() {
                   type="number"
                   min={2009}
                   max={currentYear}
-                  value={end}
-                  onChange={(e) => {
-                    const y = Number(e.target.value);
+                  key={`end-${end}`}
+                  defaultValue={end}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  onBlur={(e) => {
+                    const y = e.currentTarget.valueAsNumber;
+                    if (!Number.isInteger(y) || y < 2009 || y > currentYear) {
+                      e.currentTarget.value = String(end);
+                      return;
+                    }
                     setEnd(y);
                     if (y < start) setStart(y);
                   }}
@@ -1702,9 +1715,9 @@ export default function Home() {
                               }}
                             />
                             <Tooltip filterNull={false}
-                              content={({ active, label }) => (
+                              content={({ active, payload }) => (
                                 <TrendTooltip active={active} metric={metric}
-                                  point={chartData.find((point) => point.period === label)}
+                                  point={payload?.[0]?.payload}
                                   companies={chartCompanies} />
                               )} />
                             {chartCompanies.map((c, i) => {
@@ -1947,9 +1960,9 @@ export default function Home() {
                               }
                             />
                             <Tooltip filterNull={false}
-                              content={({ active, label }) => (
+                              content={({ active, payload }) => (
                                 <CashFlowTooltip active={active}
-                                  point={flowData.find((point) => point.period === label)} />
+                                  point={payload?.[0]?.payload} />
                               )} />
                             <ReferenceLine y={0} stroke="var(--chart-zero)" />
                             <Bar
