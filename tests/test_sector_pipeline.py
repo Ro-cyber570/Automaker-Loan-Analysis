@@ -17,6 +17,43 @@ import ingest_company
 import sector_financials as data
 
 
+class CompanyRefreshTests(unittest.TestCase):
+    def test_refresh_only_ingests_unseen_periodic_accessions(self):
+        first_period = ingest_company.date(2025, 1, 1)
+        submissions = {"filings": {"recent": {
+            "form": ["10-Q", "10-K/A", "10-K", "8-K"],
+            "accessionNumber": ["loaded", "amendment", "too-old", "other-form"],
+            "filingDate": ["2025-05-01", "2025-05-02", "2025-02-01", "2025-05-03"],
+            "reportDate": ["2025-03-31", "2025-01-01", "2024-12-31", "2025-05-03"],
+        }}}
+        with patch.object(ingest_company, "fetch_submissions", return_value=submissions), \
+             patch.object(ingest_company, "ingest_company") as ingest:
+            ingest_company.refresh_company("db", "0000000001", "sec", 2025, first_period, ["loaded"], 7)
+            ingest.assert_called_once_with(
+                "db", "0000000001", "sec", 2025, ingest_company.date.today().year + 1,
+                7, submissions, {"amendment"},
+            )
+            ingest.reset_mock()
+            ingest_company.refresh_company(
+                "db", "0000000001", "sec", 2025, first_period, ["loaded", "amendment"], 7
+            )
+            ingest.assert_not_called()
+
+    def test_refresh_defers_until_new_filing_can_be_loaded(self):
+        existing = {"accession": "loaded", "filing_form": "10-Q"}
+        availability = {"periodic_count": 2, "has_us_gaap": True, "earliest_year": 2025}
+        with patch.object(ingest_company, "fetch_all_submissions", return_value={}), \
+             patch.object(data, "fetch", return_value=b"{}"), \
+             patch.object(ingest_company, "summarize_filing_availability", return_value=availability), \
+             patch.object(ingest_company, "build_company_rows", return_value=([existing], [])), \
+             patch.object(ingest_company, "load_company") as load:
+            ingest_company.ingest_company("db", "0000000001", "sec", 2025, 2026, 7, pending={"new"})
+            load.assert_not_called()
+            existing["accession"] = "new"
+            ingest_company.ingest_company("db", "0000000001", "sec", 2025, 2026, 7, pending={"new"})
+            load.assert_called_once_with("db", "0000000001", [existing], [], 7)
+
+
 class SupplementalIndustrialCashTests(unittest.TestCase):
     def test_scoped_cash_requires_both_exact_members_and_consolidated_total(self):
         tag, version = "CashAndCashEquivalentsAtCarryingValue", "us-gaap/2025"

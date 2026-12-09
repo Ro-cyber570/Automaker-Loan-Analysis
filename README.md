@@ -38,6 +38,8 @@ The current pipeline adds fixed US GAAP mappings for noncurrent debt, current as
 
 Sector extraction includes `company-history.csv` for quarters in which a selected company filed but did not rank. The loader records historical annual revenue candidates for as-of rankings. Company ingestion archives original and amended filings. The as-of functions use filing and source-availability dates, and `public.v_company_restatement_deltas` tracks comparable changes larger than 1% against the original filing. Run a fresh sector load and re-ingest companies to populate versioned history for existing databases.
 
+The **Refresh ingested companies from SEC** workflow checks EDGAR every six hours for companies previously loaded through single-company ingestion. New quarterly and annual filing accessions, including amendments, use the existing Neon loader once the SEC facts can be resolved. Amendments remain available in filing replay and restatement history. Sector ranking and membership refreshes use the sector workflow. You can also run the company refresh workflow manually in GitHub Actions.
+
 Pull requests run Python checks. Same-repository pull requests also run SQL regression checks on an expiring schema-only branch when `NEON_CI_PROJECT_ID` and `NEON_CI_API_KEY` are configured for the CI Neon project.
 
 

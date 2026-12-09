@@ -45,11 +45,16 @@ def _extract_recent_filings(submissions):
     return filings
 
 
-def fetch_all_submissions(cik, agent, start_year):
-    """Fetch primary submissions JSON and any archived submission files covering start_year."""
-    submissions = json.loads(
+def fetch_submissions(cik, agent):
+    return json.loads(
         data.fetch(f"https://data.sec.gov/submissions/CIK{cik}.json", agent).decode("utf8")
     )
+
+
+def fetch_all_submissions(cik, agent, start_year, submissions=None):
+    """Fetch primary submissions JSON and any archived submission files covering start_year."""
+    if submissions is None:
+        submissions = fetch_submissions(cik, agent)
     archive_files = submissions.get("filings", {}).get("files", [])
     archived_payloads = []
     for meta in archive_files:
@@ -553,24 +558,8 @@ def load_company(url, cik, rows, audit_items, run_id):
             loader.create_reporting_views(cur)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--cik", required=True)
-    parser.add_argument("--start-year", type=int, default=2021)
-    parser.add_argument("--end-year", type=int, default=date.today().year)
-    parser.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID", "0")))
-    args = parser.parse_args()
-    if not re.fullmatch(r"\d{1,10}", args.cik.strip()):
-        raise ValueError("Enter a numeric SEC CIK (1-10 digits).")
-    cik = args.cik.strip().zfill(10)
-    agent = os.environ.get("SEC_USER_AGENT", "").strip()
-    if "@" not in agent or "\n" in agent or "\r" in agent:
-        raise ValueError("Set SEC_USER_AGENT to a project name and contact email.")
-    url = os.environ.get("NEON_DATABASE_URL", "").strip()
-    if not url:
-        raise ValueError("Set the NEON_DATABASE_URL Actions secret.")
-
-    submissions = fetch_all_submissions(cik, agent, args.start_year)
+def ingest_company(url, cik, agent, start_year, end_year, run_id, submissions=None, pending=None):
+    submissions = fetch_all_submissions(cik, agent, start_year, submissions)
     companyfacts = json.loads(
         data.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", agent).decode("utf8")
     )
@@ -587,26 +576,98 @@ def main():
             "SEC data will be available after the issuer's first 10-Q or 10-K filing."
         )
         return
-    effective_start = args.start_year
-    if availability["earliest_year"] and availability["earliest_year"] > args.start_year:
+    effective_start = start_year
+    if availability["earliest_year"] and availability["earliest_year"] > start_year:
         effective_start = availability["earliest_year"]
         data.note(
             f"SEC 10-Q/10-K disclosures for CIK {cik} ({company_name}) begin in {effective_start} "
-            f"(requested {args.start_year}); fetching as far back as SEC has disclosed ({effective_start}–{args.end_year})."
+            f"(requested {start_year}); fetching as far back as SEC has disclosed ({effective_start}–{end_year})."
         )
-    rows, audit_items = build_company_rows(submissions, companyfacts, effective_start, args.end_year, agent)
+    rows, audit_items = build_company_rows(submissions, companyfacts, effective_start, end_year, agent)
     if not rows:
         data.note(
-            f"No quarterly 10-Q/10-K US-GAAP observations found for CIK {cik} ({company_name}) in {effective_start}–{args.end_year}. "
+            f"No quarterly 10-Q/10-K US-GAAP observations found for CIK {cik} ({company_name}) in {effective_start}–{end_year}. "
             f"Available SEC periodic report years: {availability['earliest_year']}–{availability['latest_year']}."
         )
         return
-    load_company(url, cik, rows, audit_items, args.run_id)
+    if pending is not None and pending.isdisjoint(row["accession"] for row in rows):
+        data.note(f"CIK {cik}: new filings do not have usable quarterly facts yet; will check again.")
+        return
+    load_company(url, cik, rows, audit_items, run_id)
     amendments = sum(row["filing_form"].endswith("/A") for row in rows)
     data.note(
         f"Ingested {len(rows) - amendments} quarterly observations and archived {amendments} "
         f"amendments for CIK {cik} ({company_name})."
     )
+
+
+def refresh_ingested(url, agent, run_id):
+    import psycopg
+
+    with psycopg.connect(url, sslmode="require", connect_timeout=30) as conn:
+        tracked = conn.execute("""
+            WITH tracked_facts AS (
+              SELECT cik, fiscal_year, period_end FROM public.company_quarterly_facts
+              WHERE source_mode = 'company_ingest'
+              UNION ALL
+              SELECT cik, fiscal_year, period_end FROM public.company_filing_versions
+              WHERE source_mode = 'company_ingest'
+            )
+            SELECT tracked.cik, tracked.start_year, tracked.first_period,
+                   ARRAY(SELECT DISTINCT accession FROM public.company_filing_versions AS v
+                         WHERE v.cik = tracked.cik)
+            FROM (
+              SELECT cik, min(fiscal_year) AS start_year, min(period_end) AS first_period
+              FROM tracked_facts GROUP BY cik
+            ) AS tracked
+            ORDER BY tracked.cik
+        """).fetchall()
+
+    failures = []
+    data.note(f"Checking recent SEC filings for {len(tracked)} ingested companies.")
+    for cik, start_year, first_period, accessions in tracked:
+        try:
+            refresh_company(url, cik.zfill(10), agent, start_year, first_period, accessions, run_id)
+        except Exception as exc:
+            data.note(f"CIK {cik}: refresh failed ({type(exc).__name__}).")
+            failures.append(cik)
+    if failures:
+        raise RuntimeError(f"Could not refresh {len(failures)} companies: {', '.join(failures)}")
+
+
+def refresh_company(url, cik, agent, start_year, first_period, accessions, run_id):
+    submissions = fetch_submissions(cik, agent)
+    # shortcut: scans the SEC recent submissions window, use archives for older gaps.
+    pending = {
+        filing["accession"] for filing in _extract_recent_filings(submissions)
+        if date.fromisoformat(filing["period_end"]) >= first_period
+    }.difference(accessions)
+    if pending:
+        ingest_company(url, cik, agent, start_year, date.today().year + 1, run_id, submissions, pending)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--cik")
+    mode.add_argument("--refresh-ingested", action="store_true")
+    parser.add_argument("--start-year", type=int, default=2021)
+    parser.add_argument("--end-year", type=int, default=date.today().year)
+    parser.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID", "0")))
+    args = parser.parse_args()
+    if args.cik is not None and not re.fullmatch(r"[0-9]{1,10}", args.cik.strip()):
+        raise ValueError("Enter a numeric SEC CIK (1-10 digits).")
+    agent = os.environ.get("SEC_USER_AGENT", "").strip()
+    if "@" not in agent or "\n" in agent or "\r" in agent:
+        raise ValueError("Set SEC_USER_AGENT to a project name and contact email.")
+    url = os.environ.get("NEON_DATABASE_URL", "").strip()
+    if not url:
+        raise ValueError("Set the NEON_DATABASE_URL Actions secret.")
+
+    if args.refresh_ingested:
+        refresh_ingested(url, agent, args.run_id)
+    else:
+        ingest_company(url, args.cik.strip().zfill(10), agent, args.start_year, args.end_year, args.run_id)
 
 
 if __name__ == "__main__":
