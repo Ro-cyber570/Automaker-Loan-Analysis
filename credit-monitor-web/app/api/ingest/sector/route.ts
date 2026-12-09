@@ -33,19 +33,18 @@ export async function POST(request: Request) {
     );
   }
   const currentYear = new Date().getUTCFullYear();
-  const startYear = Number(body.start_year ?? 2021);
   const endYear = Number(body.end_year ?? currentYear - 1);
+  const startYear = Number(body.start_year ?? Math.max(2009, endYear - 4));
   const topN = Number(body.top_n ?? 5);
   if (
     !Number.isInteger(startYear) ||
     !Number.isInteger(endYear) ||
     startYear < 2009 ||
     endYear > currentYear ||
-    startYear > endYear ||
-    endYear - startYear > 5
+    startYear > endYear
   ) {
     return Response.json(
-      { error: "Choose a valid fiscal-year window (max 5 years, from 2009 through current year)." },
+      { error: "Choose a valid fiscal-year window from 2009 through the current year." },
       { status: 400, headers }
     );
   }

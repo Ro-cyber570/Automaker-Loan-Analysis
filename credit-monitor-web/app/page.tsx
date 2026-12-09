@@ -186,8 +186,8 @@ export default function Home() {
       Array<{ sic: string; office: string; title: string }>
     >([]),
     [secSectorsLoading, setSecSectorsLoading] = useState(false),
-    [ingestStart, setIngestStart] = useState(2021),
-    [ingestEnd, setIngestEnd] = useState(2025),
+    [ingestStart, setIngestStart] = useState(Math.max(2009, currentYear - 4)),
+    [ingestEnd, setIngestEnd] = useState(currentYear),
     [ingestTopN, setIngestTopN] = useState(5),
     [ingestSubmitting, setIngestSubmitting] = useState(false),
     [ingestRecheck, setIngestRecheck] = useState(false),
@@ -950,8 +950,8 @@ export default function Home() {
   }) {
     const params = entry.params;
     setIngestTab(entry.kind);
-    setIngestStart(Number(params.start_year || 2021));
-    setIngestEnd(Number(params.end_year || 2025));
+    setIngestStart(Number(params.start_year || Math.max(2009, currentYear - 4)));
+    setIngestEnd(Number(params.end_year || currentYear));
     if (entry.kind === "company") {
       setChosenCik(String(params.cik || ""));
       setChosenLabel(String(params.company || entry.label));

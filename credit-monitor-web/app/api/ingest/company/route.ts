@@ -20,18 +20,17 @@ export async function POST(request: Request) {
   }
   const cik = cikRaw.padStart(10, "0");
   const currentYear = new Date().getUTCFullYear();
-  const startYear = Number(body.start_year ?? Math.max(2021, currentYear - 4));
+  const startYear = Number(body.start_year ?? Math.max(2009, currentYear - 4));
   const endYear = Number(body.end_year ?? currentYear);
   if (
     !Number.isInteger(startYear) ||
     !Number.isInteger(endYear) ||
     startYear < 2009 ||
     endYear > currentYear ||
-    startYear > endYear ||
-    endYear - startYear > 5
+    startYear > endYear
   ) {
     return Response.json(
-      { error: "Choose a valid fiscal-year window (max 5 years, from 2009 through current year)." },
+      { error: "Choose a valid fiscal-year window from 2009 through the current year." },
       { status: 400, headers }
     );
   }
