@@ -1376,34 +1376,34 @@ export default function Home() {
             <div className="year-range">
               <label>
                 <span className="sr-only">First fiscal year</span>
-                <select
+                <input
+                  type="number"
+                  min={2009}
+                  max={currentYear}
                   value={start}
                   onChange={(e) => {
                     const y = Number(e.target.value);
                     setStart(y);
                     if (y > end) setEnd(y);
                   }}
-                >
-                  {years.map((y) => (
-                    <option key={y}>{y}</option>
-                  ))}
-                </select>
+                  aria-label="First fiscal year"
+                />
               </label>
               <span>to</span>
               <label>
                 <span className="sr-only">Last fiscal year</span>
-                <select
+                <input
+                  type="number"
+                  min={2009}
+                  max={currentYear}
                   value={end}
                   onChange={(e) => {
                     const y = Number(e.target.value);
                     setEnd(y);
                     if (y < start) setStart(y);
                   }}
-                >
-                  {years.map((y) => (
-                    <option key={y}>{y}</option>
-                  ))}
-                </select>
+                  aria-label="Last fiscal year"
+                />
               </label>
             </div>
             <button className="filter-reset" onClick={reset}>

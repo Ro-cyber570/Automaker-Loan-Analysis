@@ -479,12 +479,14 @@ main {
   padding: 0 6px;
 }
 .select-wrap select,
-.year-range select {
+.year-range select,
+.year-range input {
   border: 0;
   appearance: none;
   background: transparent;
   padding: 0 1px;
 }
+.year-range input { width: 4.5em; }
 .year-range span,
 .filter-reset {
   color: var(--muted);
