@@ -205,6 +205,7 @@ export default function Home() {
         dispatched_at: string;
         status?: string;
         conclusion?: string | null;
+        failure_reason?: string;
         updated_at?: string;
         source?: "dashboard" | "github";
       }>
@@ -216,6 +217,7 @@ export default function Home() {
       params?: Record<string, string | number>;
       status: string;
       conclusion: string | null;
+      failure_reason?: string;
     } | null>(null),
     [auditItems, setAuditItems] = useState<AuditItem[]>([]),
     [auditLoading, setAuditLoading] = useState(false),
@@ -297,6 +299,7 @@ export default function Home() {
           params: payload.activeRun.params,
           status: payload.activeRun.status || "queued",
           conclusion: payload.activeRun.conclusion ?? null,
+          failure_reason: payload.activeRun.failure_reason,
         });
       } else if (
         payload.latestRun &&
@@ -324,6 +327,7 @@ export default function Home() {
                   params: payload.latestRun.params,
                   status: "completed",
                   conclusion: payload.latestRun.conclusion,
+                  failure_reason: payload.latestRun.failure_reason,
                 }
           );
         }
@@ -509,6 +513,7 @@ export default function Home() {
                     ...prev,
                     status: match.status || prev.status,
                     conclusion: match.conclusion ?? null,
+                    failure_reason: match.failure_reason,
                   }
                 : null
             );
@@ -1455,7 +1460,7 @@ export default function Home() {
                   {activeJob.status === "completed" &&
                     activeJob.conclusion &&
                     activeJob.conclusion !== "success" && (
-                      <> — transient GitHub Actions error or failed run; retry or check GitHub Status.</>
+                      <> — {activeJob.failure_reason || "Failure details are unavailable."}</>
                     )}
                 </span>
               </div>
@@ -2906,6 +2911,9 @@ export default function Home() {
                       {" · "}
                       {new Date(run.dispatched_at).toLocaleString()}
                     </div>
+                    {st === "completed" && conc && conc !== "success" && (
+                      <p className="muted-note">{run.failure_reason || "Failure details are unavailable."}</p>
+                    )}
                     {paramEntries.length > 0 && (
                       <div className="history-params">
                         {paramEntries.map(([k, v]) => (

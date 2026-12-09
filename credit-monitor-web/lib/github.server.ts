@@ -20,6 +20,7 @@ export type WorkflowHistoryEntry = {
   dispatched_at: string;
   status?: string;
   conclusion?: string | null;
+  failure_reason?: string;
   updated_at?: string;
   source?: "dashboard" | "github";
 };
@@ -190,6 +191,7 @@ export async function dispatchWorkflow(
 
 type GithubRunItem = {
   id: number;
+  run_attempt?: number;
   name: string;
   display_title: string;
   path?: string;
@@ -198,6 +200,53 @@ type GithubRunItem = {
   created_at: string;
   updated_at: string;
 };
+
+const failureStages = new Map([
+  ["Set up job", "The workflow runner could not start."],
+  ["Run Python pipeline tests", "The pipeline tests failed before ingestion started."],
+  ["Fetch SEC companyfacts and upsert to Neon", "The company ingestion step failed while retrieving SEC data or saving it to the database."],
+  ["Reuse or extract the requested dataset, validate and load", "The sector ingestion step failed while obtaining, validating, or loading the dataset."],
+]);
+const failureReasons = new Map<string, Promise<string>>();
+const unknownFailure = "The workflow failed. The failing stage could not be identified.";
+
+async function getFailureReason(run: GithubRunItem): Promise<string | undefined> {
+  if (run.status !== "completed") return;
+  if (run.conclusion === "cancelled") return "The workflow was cancelled before it finished.";
+  if (run.conclusion === "timed_out") return "The workflow exceeded its time limit.";
+  if (run.conclusion !== "failure") return;
+
+  const attempt = run.run_attempt ?? 1;
+  const key = `${run.id}:${attempt}`;
+  const cached = failureReasons.get(key);
+  if (cached) return cached;
+
+  const reason = (async () => {
+    try {
+      const res = await githubFetch(`/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          jobs?: Array<{ steps?: Array<{ name: string; conclusion: string }> }>;
+        };
+        const failed = data.jobs?.flatMap((job) => job.steps ?? [])
+          .find((step) => step.conclusion === "failure");
+        return failureStages.get(failed?.name ?? "") ?? unknownFailure;
+      }
+    } catch {
+      // Preserve the run status when GitHub job details are unavailable.
+    }
+    failureReasons.delete(key);
+    return unknownFailure;
+  })();
+  failureReasons.set(key, reason);
+  if (failureReasons.size > 50) {
+    const oldest = failureReasons.keys().next().value;
+    if (oldest !== undefined) failureReasons.delete(oldest);
+  }
+  return reason;
+}
 
 export async function findRunByRequestId(requestId: string) {
   const res = await githubFetch(
@@ -227,6 +276,7 @@ export async function findRunByRequestId(requestId: string) {
     request_id: requestId,
     status: match.status,
     conclusion: match.conclusion,
+    failure_reason: await getFailureReason(match),
     updated_at: match.updated_at,
   };
 }
@@ -257,6 +307,7 @@ export async function listWorkflowHistory(): Promise<{
   }
 
   const matchedGhIds = new Set<number>();
+  const runsByRequest = new Map<string, GithubRunItem>();
   const merged: WorkflowHistoryEntry[] = local.map((entry) => {
     const match = ghRuns.find(
       (r) => r.display_title === entry.request_id || r.name === entry.request_id
@@ -267,6 +318,7 @@ export async function listWorkflowHistory(): Promise<{
       return { ...entry, status: githubAvailable ? "unconfirmed" : "status_unavailable" };
     }
     matchedGhIds.add(match.id);
+    runsByRequest.set(entry.request_id, match);
     if (match.status === "completed") {
       for (const [k, v] of activeDispatches.entries()) {
         if (v.request_id === entry.request_id) activeDispatches.delete(k);
@@ -283,8 +335,10 @@ export async function listWorkflowHistory(): Promise<{
   for (const r of ghRuns) {
     if (matchedGhIds.has(r.id)) continue;
     const isCompany = (r.path || "").includes("ingest-company");
+    const requestId = `github-${crypto.createHash("sha256").update(String(r.id)).digest("hex")}`;
+    runsByRequest.set(requestId, r);
     merged.push({
-      request_id: `github-${crypto.createHash("sha256").update(String(r.id)).digest("hex")}`,
+      request_id: requestId,
       workflow: isCompany ? "ingest-company-to-neon.yml" : "load-sectors-to-neon.yml",
       kind: isCompany ? "company" : "sector",
       label: isCompany ? "Company ingestion" : "Sector ingestion",
@@ -298,17 +352,21 @@ export async function listWorkflowHistory(): Promise<{
   }
 
   merged.sort((a, b) => b.dispatched_at.localeCompare(a.dispatched_at));
-  const runs = merged.slice(0, 20).map((entry) => ({
-    request_id: entry.request_id,
-    workflow: entry.workflow,
-    kind: entry.kind,
-    label: entry.label,
-    params: entry.params,
-    dispatched_at: entry.dispatched_at,
-    status: entry.status,
-    conclusion: entry.conclusion,
-    updated_at: entry.updated_at,
-    source: entry.source,
+  const runs = await Promise.all(merged.slice(0, 20).map(async (entry) => {
+    const run = runsByRequest.get(entry.request_id);
+    return {
+      request_id: entry.request_id,
+      workflow: entry.workflow,
+      kind: entry.kind,
+      label: entry.label,
+      params: entry.params,
+      dispatched_at: entry.dispatched_at,
+      status: entry.status,
+      conclusion: entry.conclusion,
+      failure_reason: run ? await getFailureReason(run) : undefined,
+      updated_at: entry.updated_at,
+      source: entry.source,
+    };
   }));
   const activeRun =
     runs.find((r) => r.status && !["completed", "unconfirmed", "status_unavailable"].includes(r.status)) || null;

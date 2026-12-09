@@ -334,19 +334,24 @@ test("public job responses preserve status without GitHub run details", async (t
 
   const requestId = "Company request 00000000-0000-4000-8000-000000000001";
   const repo = "example-owner/private-repo";
-  t.mock.method(globalThis, "fetch", async () => Response.json({
-    workflow_runs: [{
-      id: 987654321,
-      name: repo,
-      display_title: requestId,
-      path: ".github/workflows/ingest-company-to-neon.yml",
-      status: "in_progress",
-      conclusion: null,
-      html_url: "https://github.com/" + repo + "/actions/runs/987654321",
-      actor: { login: "example-owner" },
-      created_at: "2026-01-01T00:00:00Z",
-    }],
-  }));
+  let failedStep = "Run Python pipeline tests";
+  let attempt = 1;
+  t.mock.method(globalThis, "fetch", async (url) => String(url).includes("/jobs?")
+    ? Response.json({ jobs: [{ steps: [{ name: failedStep, conclusion: "failure", log: repo }] }] })
+    : Response.json({
+        workflow_runs: [{
+          id: 987654321,
+          name: repo,
+          display_title: requestId,
+          path: ".github/workflows/ingest-company-to-neon.yml",
+          status: "completed",
+          run_attempt: attempt,
+          conclusion: "failure",
+          html_url: "https://github.com/" + repo + "/actions/runs/987654321",
+          actor: { login: "example-owner" },
+          created_at: new Date().toISOString(),
+        }],
+    }));
   const { GET: listJobs } = await import("../app/api/ingest/jobs/route.ts");
   const { GET: pollJob } = await import("../app/api/ingest/jobs/[requestId]/route.ts");
   const history = await (await listJobs()).json();
@@ -354,7 +359,12 @@ test("public job responses preserve status without GitHub run details", async (t
     params: Promise.resolve({ requestId }),
   })).json();
 
-  assert.equal(history.activeRun.status, "in_progress");
-  assert.equal(poll.status, "in_progress");
+  assert.equal(history.latestRun.failure_reason, "The pipeline tests failed before ingestion started.");
+  assert.equal(poll.failure_reason, history.latestRun.failure_reason);
   assert.doesNotMatch(JSON.stringify({ history, poll }), /example-owner|private-repo|html_url|run_id|987654321|actor/);
+  attempt = 2;
+  failedStep = repo;
+  const rerun = await (await listJobs()).json();
+  assert.match(rerun.latestRun.failure_reason, /could not be identified/);
+  assert.doesNotMatch(JSON.stringify(rerun), /private-repo/);
 });
