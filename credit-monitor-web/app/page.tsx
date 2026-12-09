@@ -1000,7 +1000,7 @@ export default function Home() {
           onMouseEnter={showTip("Research workspace · Company financial monitor")}
           onMouseLeave={hideTip}
         >
-          <div className="workspace-avatar">RC</div>
+          <div className="workspace-avatar"><Building2 size={18} aria-hidden="true" /></div>
           <div className="workspace-text">
             <strong>Research workspace</strong>
             <span>Company financial monitor</span>
@@ -1105,17 +1105,6 @@ export default function Home() {
             <CircleHelp size={18} />
             <span className="nav-text">About this workspace</span>
           </button>
-          <div
-            className="user"
-            onMouseEnter={showTip("Rohit Chitale · Workspace owner")}
-            onMouseLeave={hideTip}
-          >
-            <span className="user-avatar">RC</span>
-            <div className="user-text">
-              <strong>Rohit Chitale</strong>
-              <span>Workspace owner</span>
-            </div>
-          </div>
         </div>
       </aside>
       {railTooltip && (
@@ -1175,7 +1164,6 @@ export default function Home() {
             >
               <CircleHelp size={19} />
             </button>
-            <span className="mini-avatar">RC</span>
           </div>
         </header>
         <main>
