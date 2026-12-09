@@ -14,6 +14,10 @@ import {
   companies,
   csvText,
   effectiveLiquidity,
+  endsBeforeLatestQuarter,
+  featuredPeers,
+  coverageUpperFence,
+  reportingCoverage,
   liquidityChanges,
   money,
   normalizeRows,
@@ -284,7 +288,7 @@ test("watchlist normalization, captive strip, basis change guard, and memo expor
     end: 2025,
     source: "live",
   });
-  assert.match(html, /Filing to Funding Financial Monitor Report/);
+  assert.match(html, /FilingSignal Financial Monitor Report/);
   assert.match(html, /Ford Motor/);
   assert.match(html, /Industrial-only liquidity active/);
 });
@@ -367,4 +371,28 @@ test("public job responses preserve status without GitHub run details", async (t
   const rerun = await (await listJobs()).json();
   assert.match(rerun.latestRun.failure_reason, /could not be identified/);
   assert.doesNotMatch(JSON.stringify(rerun), /private-repo/);
+});
+
+test("coverage and opening peers reflect the loaded observations", () => {
+  const observation = (cik, sic, period_end, cash, debt) => ({
+    cik, company: cik, sic, period_end, cash_usd_m: cash, current_debt_usd_m: debt,
+    cash_to_current_debt: debt > 0 ? cash / debt : null,
+    revenue_rank: 1,
+  });
+  const rows = [
+    observation("A", "one", "2025-06-30", 5, 1),
+    observation("A", "one", "2025-09-30", 6, 1),
+    observation("B", "one", "2025-06-30", 5, 1),
+    observation("B", "one", "2025-09-30", 6, 1),
+    observation("C", "two", "2025-06-30", 900, 1),
+    observation("D", "two", "2025-12-31", 1, 0),
+  ];
+  const { first, last } = reportingCoverage(rows);
+  assert.equal(first.period_end, "2025-06-30");
+  assert.equal(last.period_end, "2025-12-31");
+  assert.equal(endsBeforeLatestQuarter("2025-09-30", last.period_end), true);
+  assert.equal(endsBeforeLatestQuarter("2025-12-27", last.period_end), false);
+  assert.deepEqual(featuredPeers(rows, "cash_usd_m", false).map((row) => row.cik), ["A", "B"]);
+  const fence = coverageUpperFence(rows, false);
+  assert.ok(fence >= 6 && fence < 900);
 });

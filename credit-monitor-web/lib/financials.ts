@@ -319,6 +319,60 @@ export function companies(rows: Row[]) {
   return [...map.values()].sort((a, b) => a.company.localeCompare(b.company));
 }
 
+export function reportingCoverage(rows: Row[]) {
+  let first: Row | undefined;
+  let last: Row | undefined;
+  for (const row of rows) {
+    if (!first || row.period_end < first.period_end) first = row;
+    if (!last || row.period_end > last.period_end) last = row;
+  }
+  return { first, last };
+}
+
+export function endsBeforeLatestQuarter(period: string, latest: string | undefined) {
+  if (!latest) return false;
+  const quarter = (date: string) =>
+    Number(date.slice(0, 4)) * 4 + Math.floor((Number(date.slice(5, 7)) - 1) / 3);
+  return quarter(period) < quarter(latest);
+}
+
+export function featuredPeers(rows: Row[], metric: DashboardMetric, stripCaptive: boolean) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (dashboardMetricValue(row, metric, stripCaptive) != null) {
+      counts.set(row.cik, (counts.get(row.cik) ?? 0) + 1);
+    }
+  }
+  const groups = new Map<string, Row[]>();
+  for (const row of companies(rows)) {
+    if (!counts.has(row.cik)) continue;
+    const peers = groups.get(row.sic) ?? [];
+    peers.push(row);
+    groups.set(row.sic, peers);
+  }
+  const peers = [...groups.values()].sort((a, b) =>
+    b.filter((r) => counts.get(r.cik)! > 1).length - a.filter((r) => counts.get(r.cik)! > 1).length ||
+    b.length - a.length ||
+    a[0].sic.localeCompare(b[0].sic)
+  )[0] ?? [];
+  return peers.sort((a, b) =>
+    counts.get(b.cik)! - counts.get(a.cik)! ||
+    (a.revenue_rank ?? Infinity) - (b.revenue_rank ?? Infinity) ||
+    a.cik.localeCompare(b.cik)
+  ).slice(0, 3);
+}
+
+export function coverageUpperFence(rows: Row[], stripCaptive: boolean) {
+  const values = rows.flatMap((row) => {
+    const { coverage, debt } = effectiveLiquidity(row, stripCaptive);
+    return debt != null && debt > 0 && coverage != null && Number.isFinite(coverage) ? [coverage] : [];
+  }).sort((a, b) => a - b);
+  if (values.length < 4) return Infinity;
+  const q1 = values[Math.floor((values.length - 1) / 4)];
+  const q3 = values[Math.ceil((values.length - 1) * 3 / 4)];
+  return q3 + 1.5 * (q3 - q1);
+}
+
 export const dashboardMetrics = {
   cash_usd_m: "Cash & equivalents",
   current_debt_usd_m: "Current debt",
@@ -551,7 +605,7 @@ export function buildReviewMemoMarkdown(
       ? "Unavailable"
       : `${x.pct >= 0 ? "+" : ""}${x.pct.toFixed(1)}%`;
   const lines = [
-    `# Filing to Funding Analyst Review Record — ${r.company}`,
+    `# FilingSignal Analyst Review Record — ${r.company}`,
     ``,
     `- **CIK:** \`${r.cik}\` | **SIC:** \`${r.sic}\` (${industryName(r.sic, r.industry)})`,
     `- **Period:** FY ${r.fiscal_year} Q${r.fiscal_quarter} (Period End: \`${r.period_end}\`)`,
@@ -666,7 +720,7 @@ export function buildDashboardReportHtml(params: {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Filing to Funding Financial Monitor Report (FY ${start}–${end})</title>
+  <title>FilingSignal Financial Monitor Report (FY ${start}–${end})</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #202943; background: #f2f4fa; margin: 0; padding: 28px; }
     .wrap { max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #d5dceb; border-radius: 10px; padding: 28px; }
@@ -693,7 +747,7 @@ export function buildDashboardReportHtml(params: {
   <div class="wrap">
     <div class="top">
       <div>
-        <h1>Filing to Funding Financial Monitor Report</h1>
+        <h1>FilingSignal Financial Monitor Report</h1>
         <div class="meta">FY ${start}–${end} · ${latest.length} companies · ${rows.length} company-quarters · Source: ${escapeHtml(
           source
         )}${stripCaptive ? " · Industrial-only liquidity active" : ""} · Generated ${new Date().toISOString().slice(0, 10)}</div>

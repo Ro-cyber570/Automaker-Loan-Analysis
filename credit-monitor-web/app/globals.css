@@ -841,6 +841,11 @@ main {
   justify-content: space-between;
 }
 .signal-tag,
+.coverage-flag {
+  display: block;
+  color: var(--text-amber);
+  font-size: 12px;
+}
 .status-badge,
 .quality-pill {
   border-radius: 5px;

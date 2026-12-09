@@ -1,6 +1,6 @@
-# Filing to Funding
+# FilingSignal
 
-Filing to Funding reads the same Neon reporting view as Power BI. Search by company name or SEC CIK, select one or more issuers, and choose a fiscal-year range. The company table shows the latest observation in that range. The CSV includes every matching quarterly observation, its filing links and the loader's review explanation.
+FilingSignal reads the same Neon reporting view as Power BI. Search by company name or SEC CIK, select one or more issuers, and choose a fiscal-year range. The company table shows the latest observation in that range. The CSV includes every matching quarterly observation, its filing links and the loader's review explanation.
 
 ## Run locally on Windows
 

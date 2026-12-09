@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Filing to Funding | Company Financial Monitor",
+  title: "FilingSignal | Company Financial Monitor",
   description: "Company financial trends, review signals and SEC filing evidence in one workspace.",
   icons: {
     icon: "/favicon.svg",

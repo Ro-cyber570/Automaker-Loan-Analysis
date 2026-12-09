@@ -1,4 +1,4 @@
-# Filing to Funding
+# FilingSignal
 
 Run **Load sector data to Neon** as the entry point. It checks the requested dataset in Neon, reuses a matching successful extraction artifact when available, or triggers **Sector quarterly financials** and follows that specific run until completion.
 

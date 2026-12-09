@@ -61,6 +61,10 @@ import {
   DashboardMetric,
   Dataset,
   effectiveLiquidity,
+  endsBeforeLatestQuarter,
+  featuredPeers,
+  coverageUpperFence,
+  reportingCoverage,
   industryName,
   largestMetricBasis,
   liquidityChanges,
@@ -130,6 +134,7 @@ const subtitles = {
 };
 export default function Home() {
   const [darkTheme, setDarkTheme] = useState(false);
+  const currentYear = new Date().getUTCFullYear();
   useEffect(() => {
     const preference = localStorage.getItem("creditscope-theme");
     const dark = preference ? preference === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -149,8 +154,8 @@ export default function Home() {
     [loading, setLoading] = useState(true),
     [view, setView] = useState<View>("overview");
   const [selected, setSelected] = useState<string[]>([]),
-    [start, setStart] = useState(2021),
-    [end, setEnd] = useState(2025),
+    [startYear, setStart] = useState<number | null>(null),
+    [endYear, setEnd] = useState<number | null>(null),
     [industrySics, setIndustrySics] = useState<string[] | null>(null),
     [industryPicker, setIndustryPicker] = useState(false),
     [search, setSearch] = useState("");
@@ -226,7 +231,8 @@ export default function Home() {
     >([]),
     [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<DashboardMetric>("cash_usd_m"),
-    [companyScope, setCompanyScope] = useState<CompanyScope>("peers"),
+    [selectedScope, setCompanyScope] = useState<CompanyScope | null>(null),
+    [showAllPeers, setShowAllPeers] = useState(false),
     [yZoom, setYZoom] = useState<number>(1),
     [yPanRatio, setYPanRatio] = useState<number>(0),
     [isPanning, setIsPanning] = useState(false),
@@ -272,10 +278,6 @@ export default function Home() {
       if (!response.ok) throw Error(result.error || "Unable to read data.");
       result.rows = normalizeRows(result.rows);
       setData(result);
-      if (result.rows.length) {
-        setStart(Math.min(...result.rows.map((r: Row) => r.fiscal_year)));
-        setEnd(Math.max(...result.rows.map((r: Row) => r.fiscal_year)));
-      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to read data.");
     } finally {
@@ -478,7 +480,7 @@ export default function Home() {
           ) {
             const clampedEnd =
               typeof payload.latest_report_year === "number"
-                ? Math.max(payload.earliest_report_year, Math.min(2026, payload.latest_report_year))
+                ? Math.max(payload.earliest_report_year, Math.min(currentYear, payload.latest_report_year))
                 : Math.max(payload.earliest_report_year, ingestEnd);
             setIngestStart(payload.earliest_report_year);
             if (clampedEnd > ingestEnd) setIngestEnd(clampedEnd);
@@ -553,6 +555,8 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [activeJob]);
   const all = data?.rows ?? emptyRows;
+  const hasRankedPeers = all.some((row) => row.revenue_rank != null && row.is_selected !== false);
+  const companyScope = selectedScope ?? (hasRankedPeers ? "peers" : "all");
   const secSectorMap = useMemo(
     () => Object.fromEntries(secSectors.map((s) => [s.sic, s.title])),
     [secSectors]
@@ -574,16 +578,21 @@ export default function Home() {
     () => [...new Set(all.map((r) => r.fiscal_year))].sort((a, b) => a - b),
     [data]
   );
+  const start = startYear ?? years[0] ?? 0;
+  const end = endYear ?? years.at(-1) ?? 0;
+  const coverage = useMemo(() => reportingCoverage(all), [all]);
+  const datasetEnd = coverage.last?.period_end;
+  const ratioFence = useMemo(() => coverageUpperFence(all, stripCaptive), [all, stripCaptive]);
   const industries = [...new Set(all.map((r) => r.sic))].sort();
   const checkedIndustries = industries.filter((sic) => industrySics === null || industrySics.includes(sic));
   const selectRows = useCallback((observations: Row[]) => observations.filter(
     (r) =>
       (companyScope !== "watchlist" || selected.includes(r.cik)) &&
-      (view !== "overview" || companyScope !== "peers" || (r.revenue_rank != null && r.revenue_rank <= 10 && r.is_selected !== false)) &&
+      (companyScope !== "peers" || (r.revenue_rank != null && r.is_selected !== false)) &&
       r.fiscal_year >= start &&
       r.fiscal_year <= end &&
       (industrySics === null || industrySics.includes(r.sic))
-  ), [companyScope, selected, view, start, end, industrySics]);
+  ), [companyScope, selected, start, end, industrySics]);
   const rows = useMemo(() => selectRows(all), [all, selectRows]);
   const latest = useMemo(() => companies(rows), [rows]);
   const alerts = latest.flatMap((row) =>
@@ -593,7 +602,9 @@ export default function Home() {
   const percent = rows.length
     ? Math.round(((rows.length - reviewRows.length) / rows.length) * 100)
     : 0;
-  const latestDate = latest.map((r) => r.period_end).sort().at(-1);
+  const scopedCoverage = useMemo(() => reportingCoverage(rows), [rows]);
+  const latestDate = scopedCoverage.last?.period_end;
+  const scopeLabel = { peers: "Ranked sector peers", all: "All loaded companies", watchlist: "Watchlist" }[companyScope];
   const chartData = useMemo(() => {
     const periods = new Map<string, Record<string, unknown>>();
     const latestBasis = new Map(latest.map((row) => [row.cik, dashboardMetricBasis(row, metric, stripCaptive)]));
@@ -614,10 +625,19 @@ export default function Home() {
       String(a.period).localeCompare(String(b.period))
     );
   }, [rows, latest, start, end, metric, stripCaptive]);
-  const chartCompanies = useMemo(() => latest.filter((company) =>
+  const availableChartCompanies = latest.filter((company) =>
     chartData.some((point) => typeof point[company.cik] === "number")
-  ), [latest, chartData]);
-  const missingChartCompanies = latest.length - chartCompanies.length;
+  );
+  const featured = useMemo(() => {
+    const periods = new Map(chartData.map((point) => [point.period, point]));
+    const chartRows = rows.filter((row) =>
+      typeof periods.get(`${row.fiscal_year} Q${row.fiscal_quarter}`)?.[row.cik] === "number"
+    );
+    return featuredPeers(chartRows, metric, stripCaptive);
+  }, [rows, chartData, metric, stripCaptive]);
+  const focusPeers = companyScope === "peers" && !showAllPeers;
+  const chartCompanies = focusPeers ? featured : availableChartCompanies;
+  const missingChartCompanies = latest.length - availableChartCompanies.length;
   const focusedSeries = chartCompanies.some((company) => company.cik === focusedSeriesId) ? focusedSeriesId : null;
   const { yDomain, yTickMax, yTickMin } = useMemo(() => {
     const ciks = focusedSeries
@@ -767,11 +787,12 @@ export default function Home() {
     });
   };
   const reset = () => {
-    setCompanyScope("peers");
+    setCompanyScope(null);
     setMetric("cash_usd_m");
     setIndustrySics(null);
-    setStart(years[0] || 2021);
-    setEnd(years.at(-1) || 2025);
+    setStart(null);
+    setEnd(null);
+    setShowAllPeers(false);
     setSearch("");
   };
   const exportData = () => {
@@ -780,7 +801,7 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `filing-to-funding-${start}-${end}.csv`;
+    a.download = `filingsignal-${start}-${end}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     setToast(`Exported ${rows.length} company-quarter rows (CSV).`);
@@ -802,7 +823,7 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `filing-to-funding-${start}-${end}.json`;
+    a.download = `filingsignal-${start}-${end}.json`;
     a.click();
     URL.revokeObjectURL(url);
     setToast(`Exported ${rows.length} company-quarter rows (JSON).`);
@@ -824,7 +845,7 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `filing-to-funding-report-${start}-${end}.html`;
+    a.download = `filingsignal-report-${start}-${end}.html`;
     a.click();
     URL.revokeObjectURL(url);
     setToast("Downloaded standalone dashboard report (.html).");
@@ -852,7 +873,7 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `filing-to-funding-${row.cik}-FY${row.fiscal_year}Q${row.fiscal_quarter}.${format}`;
+    a.download = `filingsignal-${row.cik}-FY${row.fiscal_year}Q${row.fiscal_quarter}.${format}`;
     a.click();
     URL.revokeObjectURL(url);
     setToast(`Exported ${format.toUpperCase()} analyst review record.`);
@@ -963,15 +984,15 @@ export default function Home() {
         <a
           className="brand"
           href="/"
-          onMouseEnter={showTip("Filing to Funding — Reset view")}
+          onMouseEnter={showTip("FilingSignal — Reset view")}
           onMouseLeave={hideTip}
-          aria-label="Filing to Funding home"
+          aria-label="FilingSignal home"
         >
           <span className="brand-mark">
             <Layers3 size={23} />
           </span>
           <span className="brand-text">
-            Filing to Funding
+            FilingSignal
           </span>
         </a>
         <div
@@ -1173,48 +1194,50 @@ export default function Home() {
               Export data
             </button>
           </div>
-          {data?.captured_at && (
+          {coverage.first && datasetEnd && (
             <p className="muted-note">
-              {data.source === "snapshot" ? "Saved SEC data" : "SEC data updated"} ? {data.captured_at.slice(0, 10)}
+              Historical reporting coverage {coverage.first.period_end} to {datasetEnd}
+              {data?.captured_at && (
+                <>. {data.source === "snapshot" ? "Snapshot captured" : "Dataset loaded"} {data.captured_at.slice(0, 10)}</>
+              )}
             </p>
           )}
           <section className="filter-bar" aria-label="Dataset filters">
+            <label className="select-wrap">
+              <span className="sr-only">Company scope</span>
+              <select value={companyScope} onChange={(event) => {
+                setCompanyScope(event.target.value as CompanyScope);
+                setFocusedSeries(null);
+                setYZoom(1);
+                setYPanRatio(0);
+              }}>
+                <option value="peers" disabled={!hasRankedPeers}>Ranked sector peers</option>
+                <option value="all">All loaded companies</option>
+                <option value="watchlist" disabled={!selected.length}>Watchlist{selected.length ? ` (${selected.length} saved)` : ""}</option>
+              </select>
+              <ChevronDown size={14} />
+            </label>
             {view === "overview" && (
-              <>
-                <label className="select-wrap">
-                  <span className="sr-only">Overview company view</span>
-                  <select value={companyScope} onChange={(event) => {
-                    setCompanyScope(event.target.value as CompanyScope);
-                    setFocusedSeries(null);
-                    setYZoom(1);
-                    setYPanRatio(0);
-                  }}>
-                    <option value="peers">Sector peers</option>
-                    <option value="all">All companies</option>
-                    <option value="watchlist" disabled={!selected.length}>Watchlist{selected.length ? ` (${selected.length})` : ""}</option>
-                  </select>
-                  <ChevronDown size={14} />
-                </label>
-                <label className="select-wrap">
-                  <span className="sr-only">Financial metric</span>
-                  <select value={metric} onChange={(event) => {
-                    setMetric(event.target.value as DashboardMetric);
-                    setFocusedSeries(null);
-                    setYZoom(1);
-                    setYPanRatio(0);
-                  }}>
-                    {Object.entries(dashboardMetrics).map(([key, label]) => (
-                      <option key={key} value={key}>{label}</option>
-                    ))}
-                  </select>
-                  <ChevronDown size={14} />
-                </label>
-              </>
+              <label className="select-wrap">
+                <span className="sr-only">Financial metric</span>
+                <select value={metric} onChange={(event) => {
+                  setMetric(event.target.value as DashboardMetric);
+                  setFocusedSeries(null);
+                  setYZoom(1);
+                  setYPanRatio(0);
+                }}>
+                  {Object.entries(dashboardMetrics).map(([key, label]) => (
+                    <option key={key} value={key}>{label}</option>
+                  ))}
+                </select>
+                <ChevronDown size={14} />
+              </label>
             )}
             <div className="company-picker" ref={pickerRef}>
               <button
                 className="company-trigger"
                 aria-expanded={picker}
+                title="Search the loaded company directory and SEC EDGAR"
                 onClick={() => setPicker(!picker)}
               >
                 <Search size={18} />
@@ -1228,7 +1251,7 @@ export default function Home() {
                     ? `${selected.length} companies selected`
                     : "Search & select companies"}
                 </span>
-                <span className="selection-count">{companyScope === "watchlist" ? selected.length : directory.length}</span>
+                <span className="selection-count">{latest.length} in view</span>
                 <ChevronDown size={16} />
               </button>
               {picker && (
@@ -1244,7 +1267,7 @@ export default function Home() {
                     />
                   </div>
                   <div className="picker-meta">
-                    {filteredDirectory.length} loaded · SEC universe enabled
+                    {filteredDirectory.length} in loaded directory · SEC universe enabled
                     <button onClick={() => setCompanyScope("all")}>
                       Show all companies
                     </button>
@@ -1263,7 +1286,7 @@ export default function Home() {
                         <span>
                           <strong>{shortName(c.company)}</strong>
                           <small>
-                            {industryName(c.sic, c.industry, secSectorMap)} · CIK {c.cik}
+                            {industryName(c.sic, c.industry, secSectorMap)} · CIK {c.cik} {"\u00b7"} Latest loaded {c.period_end}
                           </small>
                         </span>
                       </button>
@@ -1390,7 +1413,7 @@ export default function Home() {
               className={"toggle-pill " + (stripCaptive ? "active" : "")}
               aria-pressed={stripCaptive}
               onClick={() => setStripCaptive((v) => !v)}
-              title="Toggle industrial-only liquidity for captive-finance issuers (Ford, GM, PACCAR)"
+              title="Use industrial-only liquidity where a verified captive-finance split is available"
             >
               <SlidersHorizontal size={14} />
               Strip captive finance
@@ -1423,11 +1446,15 @@ export default function Home() {
           <div className="context-line">
             <span>
               <span className="context-dot" />
+              {scopeLabel}<span className="dot-separator">{"\u00b7"}</span>
               {latest.length} companies<span className="dot-separator">·</span>
               {rows.length} company-quarters
-              <span className="dot-separator">·</span>FY {start}–{end}
+              <span className="dot-separator">·</span>FY {start || "\u2014"}–{end || "\u2014"}
             </span>
-            <span>USD millions unless stated otherwise</span>
+            <span>
+              {scopedCoverage.first && latestDate && `Periods in view ${scopedCoverage.first.period_end} to ${latestDate} \u00b7 `}
+              USD millions unless stated otherwise
+            </span>
           </div>
           {activeJob && (
             <div
@@ -1562,9 +1589,17 @@ export default function Home() {
                       <div className="panel-heading">
                         <div>
                           <h2>Financial position over time</h2>
-                          <p>Compare reported company-quarter values</p>
+                          <p>{focusPeers && featured.length
+                            ? `Focused comparison \u00b7 ${industryName(featured[0].sic, featured[0].industry, secSectorMap)} \u00b7 ${featured.length} plotted`
+                            : `${chartCompanies.length} companies plotted in this scope`}</p>
                         </div>
                         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          {companyScope === "peers" && (
+                            <button className="toggle-pill" type="button" aria-pressed={showAllPeers}
+                              onClick={() => { setShowAllPeers(!showAllPeers); setFocusedSeries(null); setYZoom(1); setYPanRatio(0); }}>
+                              {showAllPeers ? "Focused peers" : "Plot all peers"}
+                            </button>
+                          )}
                           <div className="zoom-controls" role="group" aria-label="Chart Y-axis zoom">
                             <button
                               type="button"
@@ -1896,6 +1931,8 @@ export default function Home() {
                     setSort={setSort}
                     stripCaptive={stripCaptive}
                     secSectorMap={secSectorMap}
+                    datasetEnd={datasetEnd}
+                    ratioFence={ratioFence}
                     onFocus={setFocused}
                   />
                   <div className="lower-grid">
@@ -1996,7 +2033,7 @@ export default function Home() {
                       </div>
                       <button
                         className="panel-link"
-                        onClick={() => setView("quality")}
+                        onClick={() => navigate("quality")}
                       >
                         Inspect data quality
                         <ChevronRight size={15} />
@@ -2011,9 +2048,7 @@ export default function Home() {
                     <Building2 size={20} />
                     <p>
                       <strong>Your selection controls the analysis.</strong>{" "}
-                      Observations exist when a company belonged to that year’s
-                      extracted peer group. Adding an arbitrary company is a
-                      separate extraction step.
+                      Each row shows the latest loaded observation within your filters. Switch to All loaded companies to include unranked history.
                     </p>
                   </div>
                   <CompanyTable
@@ -2024,6 +2059,8 @@ export default function Home() {
                     setSort={setSort}
                     stripCaptive={stripCaptive}
                     secSectorMap={secSectorMap}
+                    datasetEnd={datasetEnd}
+                    ratioFence={ratioFence}
                     onFocus={setFocused}
                   />
                 </>
@@ -2036,7 +2073,7 @@ export default function Home() {
                       <p>
                         {reviewRows.length} flagged rows ·{" "}
                         {rows.length - reviewRows.length} complete rows ·
-                        Missing values mean Filing to Funding has no verified value for that metric and period.
+                        Missing values mean FilingSignal has no verified value for that metric and period.
                       </p>
                     </div>
                     <span className="quality-pill">Mapping review</span>
@@ -2178,7 +2215,7 @@ export default function Home() {
           <footer className="page-footer">
             <span>
               <Layers3 size={15} />
-              Filing to Funding<span className="dot-separator">·</span>Evidence behind
+              FilingSignal<span className="dot-separator">·</span>Evidence behind
               the overview.
             </span>
             <span>Retrospective screening · No lending recommendation</span>
@@ -2310,7 +2347,7 @@ export default function Home() {
                 <p>
                   A missing value can mean the company did not disclose it at the required level,
                   the filing used a tag we could not verify, or a prior period is needed to calculate it.
-                  {localRecheck && " Recheck SEC Company Facts to see whether Filing to Funding can fill the gap."}
+                  {localRecheck && " Recheck SEC Company Facts to see whether FilingSignal can fill the gap."}
                 </p>
                 {localRecheck && <button
                   className="button button-green"
@@ -2369,6 +2406,18 @@ export default function Home() {
                 </div>
               ))}
             </div>
+            {liq.coverage != null && liq.cash != null && liq.debt != null && liq.debt > 0 && (
+              <div className="section-callout">
+                <Activity size={18} />
+                <p>
+                  <strong>{liq.coverage > ratioFence ? "Unusually high cash coverage" : "Cash coverage calculation"}</strong><br />
+                  ${liq.cash.toLocaleString("en-US", { maximumFractionDigits: 6 })}M in {liq.stripped ? "industrial cash" : "cash and equivalents"} {"\u00f7"}
+                  {" "}${liq.debt.toLocaleString("en-US", { maximumFractionDigits: 6 })}M in {liq.stripped ? "industrial current debt" : "current debt"} = {ratio(liq.coverage)}.
+                  {liq.coverage > ratioFence && " The small current-debt balance relative to cash drives this ratio."}
+                  {" "}Current debt is only the short-term portion of borrowings. <SourceLink href={focused.filing_url} />
+                </p>
+              </div>
+            )}
             {(focused.industrial_current_debt_usd_m != null ||
               focused.captive_finance_current_debt_usd_m != null ||
               focused.industrial_cash_usd_m != null) && (
@@ -2765,7 +2814,7 @@ export default function Home() {
                 <input
                   type="number"
                   min={2009}
-                  max={2026}
+                  max={currentYear}
                   value={ingestStart}
                   onChange={(e) => setIngestStart(Number(e.target.value))}
                 />
@@ -2775,7 +2824,7 @@ export default function Home() {
                 <input
                   type="number"
                   min={2009}
-                  max={2026}
+                  max={currentYear}
                   value={ingestEnd}
                   onChange={(e) => setIngestEnd(Number(e.target.value))}
                 />
@@ -2786,7 +2835,7 @@ export default function Home() {
               <p>
                 {ingestRecheck
                   ? "Recheck this company’s filing data even if its quarters are already loaded."
-                  : "Filing to Funding checks the requested years and ranks first. Requests for missing data are processed in the background."}
+                  : "FilingSignal checks the requested years and ranks first. Requests for missing data are processed in the background."}
                 {captchaSiteKey && " Complete human verification to request missing data."}
               </p>
             </div>
@@ -3098,6 +3147,8 @@ function CompanyTable({
   setSort,
   stripCaptive,
   secSectorMap,
+  datasetEnd,
+  ratioFence,
   onFocus,
 }: {
   table: Row[];
@@ -3107,6 +3158,8 @@ function CompanyTable({
   setSort: (s: string) => void;
   stripCaptive: boolean;
   secSectorMap: Record<string, string>;
+  datasetEnd?: string;
+  ratioFence: number;
   onFocus: (r: Row) => void;
 }) {
   return (
@@ -3168,6 +3221,7 @@ function CompanyTable({
                   </td>
                   <td>
                     {r.period_end}
+                    {endsBeforeLatestQuarter(r.period_end, datasetEnd) && <small className="coverage-flag">Earlier than latest loaded quarter</small>}
                     <small>
                       FY {r.fiscal_year} Q{r.fiscal_quarter}
                       {r.filing_lag_days != null ? ` · +${r.filing_lag_days}d` : ""}
@@ -3206,6 +3260,11 @@ function CompanyTable({
                   >
                     <FinancialValue value={liq.coverage} format="ratio"
                       reason={liq.debt === 0 ? "No current debt reported. The coverage ratio is undefined." : missingMetricReason(r, "Cash / debt")} />
+                    {liq.coverage != null && liq.coverage > ratioFence && (
+                      <button type="button" className="panel-link coverage-flag" onClick={() => onFocus(r)}>
+                        Review ratio inputs
+                      </button>
+                    )}
                   </td>
                   <td
                     className={
