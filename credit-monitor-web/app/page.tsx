@@ -1,6 +1,7 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ScreeningRulesEditor } from "../components/screening-rules-editor";
+import { IngestCaptcha } from "../components/ingest-captcha";
 import {
   Bar,
   BarChart,
@@ -27,7 +28,6 @@ import {
   CircleCheck,
   CircleHelp,
   Clock3,
-  Database,
   ExternalLink,
   FileCheck2,
   FileText,
@@ -73,8 +73,8 @@ import {
   screeningRuleLabels,
   shortName,
   signals,
-  topDashboardCompanies,
 } from "../lib/financials";
+import { StressPanel } from "../components/stress-panel";
 const colors = [
   "#2c7e68",
   "#6d8cda",
@@ -112,8 +112,10 @@ const reviewMetricChecks: Record<string, string> = {
   capex_ytd_usd_m: "Check the investing section for purchases of property, plant and equipment. Verify the fiscal year-to-date period and whether the line combines other investments.",
 };
 type View = "overview" | "companies" | "quality" | "sources";
-type CompanyScope = "top" | "all" | "watchlist";
+type CompanyScope = "peers" | "all" | "watchlist";
 const emptyRows: Row[] = [];
+const captchaSiteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+const localRecheck = process.env.NODE_ENV !== "production" && !captchaSiteKey;
 const titles = {
   overview: "Financial overview",
   companies: "Company review",
@@ -151,7 +153,8 @@ export default function Home() {
   const [selected, setSelected] = useState<string[]>([]),
     [start, setStart] = useState(2021),
     [end, setEnd] = useState(2025),
-    [industry, setIndustry] = useState("all"),
+    [industrySics, setIndustrySics] = useState<string[] | null>(null),
+    [industryPicker, setIndustryPicker] = useState(false),
     [search, setSearch] = useState("");
   const [picker, setPicker] = useState(false),
     [settings, setSettings] = useState(false),
@@ -174,20 +177,19 @@ export default function Home() {
       latest_report_year?: number | null;
       notice?: string;
     } | null>(null),
-    [selectedSectors, setSelectedSectors] = useState<string[]>(["3711", "2834", "2911"]),
+    [selectedSectors, setSelectedSectors] = useState<string[]>([]),
     [sectorQuery, setSectorQuery] = useState(""),
     [secSectors, setSecSectors] = useState<
       Array<{ sic: string; office: string; title: string }>
     >([]),
     [secSectorsLoading, setSecSectorsLoading] = useState(false),
-    [pbitAvailable, setPbitAvailable] = useState<{ available: boolean; filename: string | null }>({
-      available: false,
-      filename: null,
-    }),
     [ingestStart, setIngestStart] = useState(2021),
     [ingestEnd, setIngestEnd] = useState(2025),
     [ingestTopN, setIngestTopN] = useState(5),
     [ingestSubmitting, setIngestSubmitting] = useState(false),
+    [ingestRecheck, setIngestRecheck] = useState(false),
+    [captchaToken, setCaptchaToken] = useState(""),
+    [captchaAttempt, setCaptchaAttempt] = useState(0),
     [ingestError, setIngestError] = useState(""),
     [historyOpen, setHistoryOpen] = useState(false),
     [historyLoading, setHistoryLoading] = useState(false),
@@ -228,7 +230,7 @@ export default function Home() {
     >([]),
     [secSearching, setSecSearching] = useState(false);
   const [metric, setMetric] = useState<DashboardMetric>("cash_usd_m"),
-    [companyScope, setCompanyScope] = useState<CompanyScope>("top"),
+    [companyScope, setCompanyScope] = useState<CompanyScope>("peers"),
     [yZoom, setYZoom] = useState<number>(1),
     [yPanRatio, setYPanRatio] = useState<number>(0),
     [isPanning, setIsPanning] = useState(false),
@@ -247,7 +249,15 @@ export default function Home() {
       // Use defaults if browser storage is unavailable or invalid.
     }
   }, []);
+  useEffect(() => {
+    if (!ingestOpen) {
+      setIngestRecheck(false);
+      setCaptchaToken("");
+    }
+  }, [ingestOpen]);
   const pickerRef = useRef<HTMLDivElement>(null);
+  const industryPickerRef = useRef<HTMLDivElement>(null);
+  const industryTriggerRef = useRef<HTMLButtonElement>(null);
   const panDragRef = useRef<{
     startX: number;
     startY: number;
@@ -335,21 +345,6 @@ export default function Home() {
   useEffect(() => {
     readData();
     refreshWorkflowHistory();
-    fetch("/api/powerbi/template?check=1", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : { available: false, filename: null }))
-      .then((payload) =>
-        setPbitAvailable({
-          available: Boolean(payload?.available),
-          filename: payload?.filename || null,
-        })
-      )
-      .catch(() => setPbitAvailable({ available: false, filename: null }));
-    setSecSectorsLoading(true);
-    fetch("/api/sectors", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : { items: [] }))
-      .then((payload) => setSecSectors(Array.isArray(payload.items) ? payload.items : []))
-      .catch(() => setSecSectors([]))
-      .finally(() => setSecSectorsLoading(false));
     try {
       const saved = JSON.parse(
         localStorage.getItem("creditscope-watchlist") || "null"
@@ -362,9 +357,13 @@ export default function Home() {
     const close = (e: MouseEvent) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target as Node))
         setPicker(false);
+      if (industryPickerRef.current && !industryPickerRef.current.contains(e.target as Node))
+        setIndustryPicker(false);
     };
     const escape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (industryPickerRef.current?.contains(document.activeElement)) industryTriggerRef.current?.focus();
+        setIndustryPicker(false);
         setPicker(false);
         setSettings(false);
         setInfo(false);
@@ -433,6 +432,17 @@ export default function Home() {
     return () => clearTimeout(timer);
   }, [search, picker]);
   useEffect(() => {
+    if (!ingestOpen || ingestTab !== "sector") return;
+    const controller = new AbortController();
+    setSecSectorsLoading(true);
+    fetch("/api/sectors", { cache: "no-store", signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : { items: [] }))
+      .then((payload) => setSecSectors(Array.isArray(payload.items) ? payload.items : []))
+      .catch(() => { if (!controller.signal.aborted) setSecSectors([]); })
+      .finally(() => { if (!controller.signal.aborted) setSecSectorsLoading(false); });
+    return () => controller.abort();
+  }, [ingestOpen, ingestTab]);
+  useEffect(() => {
     const q = tickerQuery.trim();
     if (!ingestOpen || ingestTab !== "company" || q.length < 1) {
       setTickerMatches([]);
@@ -488,7 +498,7 @@ export default function Home() {
     };
   }, [chosenCik, ingestOpen, ingestTab]);
   useEffect(() => {
-    if (!activeJob || activeJob.status === "completed") return;
+    if (!activeJob || ["completed", "unconfirmed", "status_unavailable"].includes(activeJob.status)) return;
     const timer = setInterval(async () => {
       try {
         if (activeJob.request_id.startsWith("github-")) {
@@ -569,24 +579,17 @@ export default function Home() {
     [data]
   );
   const industries = [...new Set(all.map((r) => r.sic))].sort();
-  const topView = view === "overview" && companyScope === "top";
-  const filteredRows = useMemo(() => all.filter(
+  const checkedIndustries = industries.filter((sic) => industrySics === null || industrySics.includes(sic));
+  const selectRows = useCallback((observations: Row[]) => observations.filter(
     (r) =>
       (companyScope !== "watchlist" || selected.includes(r.cik)) &&
+      (view !== "overview" || companyScope !== "peers" || (r.revenue_rank != null && r.revenue_rank <= 10 && r.is_selected !== false)) &&
       r.fiscal_year >= start &&
       r.fiscal_year <= end &&
-      (industry === "all" || r.sic === industry)
-  ), [all, companyScope, selected, start, end, industry]);
-  const filteredLatest = useMemo(() => companies(filteredRows), [filteredRows]);
-  const ranking = useMemo(() => topView ? topDashboardCompanies(filteredLatest, metric, stripCaptive) : [],
-    [topView, filteredLatest, metric, stripCaptive]);
-  const latest = useMemo(() => topView ? ranking.map(({ row }) => row) : filteredLatest,
-    [topView, ranking, filteredLatest]);
-  const rows = useMemo(() => {
-    if (!topView) return filteredRows;
-    const rankedIds = new Set(latest.map((row) => row.cik));
-    return filteredRows.filter((row) => rankedIds.has(row.cik));
-  }, [topView, latest, filteredRows]);
+      (industrySics === null || industrySics.includes(r.sic))
+  ), [companyScope, selected, view, start, end, industrySics]);
+  const rows = useMemo(() => selectRows(all), [all, selectRows]);
+  const latest = useMemo(() => companies(rows), [rows]);
   const alerts = latest.flatMap((row) =>
     quarterReviewChanges(row, all, rules, stripCaptive).signals.map((signal) => ({ ...signal, row }))
   ).sort((a, b) => Number(b.isNew) - Number(a.isNew));
@@ -768,9 +771,9 @@ export default function Home() {
     });
   };
   const reset = () => {
-    setCompanyScope("top");
+    setCompanyScope("peers");
     setMetric("cash_usd_m");
-    setIndustry("all");
+    setIndustrySics(null);
     setStart(years[0] || 2021);
     setEnd(years.at(-1) || 2025);
     setSearch("");
@@ -781,7 +784,7 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `creditscope-${start}-${end}.csv`;
+    a.download = `filing-to-funding-${start}-${end}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     setToast(`Exported ${rows.length} company-quarter rows (CSV).`);
@@ -789,7 +792,7 @@ export default function Home() {
   const exportJsonData = () => {
     const payload = JSON.stringify(
       {
-        source: data?.source || "neon",
+        source: data?.source || "live",
         captured_at: data?.captured_at || null,
         fiscal_years: { start, end },
         row_count: rows.length,
@@ -803,7 +806,7 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `creditscope-${start}-${end}.json`;
+    a.download = `filing-to-funding-${start}-${end}.json`;
     a.click();
     URL.revokeObjectURL(url);
     setToast(`Exported ${rows.length} company-quarter rows (JSON).`);
@@ -817,7 +820,7 @@ export default function Home() {
       stripCaptive,
       start,
       end,
-      source: data?.source || "neon",
+      source: data?.source || "live",
       sectorMap: secSectorMap,
     });
     const url = URL.createObjectURL(
@@ -825,33 +828,35 @@ export default function Home() {
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `creditscope-report-${start}-${end}.html`;
+    a.download = `filing-to-funding-report-${start}-${end}.html`;
     a.click();
     URL.revokeObjectURL(url);
     setToast("Downloaded standalone dashboard report (.html).");
   };
-  const exportMemo = (row: Row, format: "md" | "json") => {
+  const exportMemo = (row: Row, format: "md" | "json" | "csv") => {
+    const evidence = auditItems.filter((item) => item.accession === row.accession);
+    const reviewRecord = {
+      observation: row,
+      signals: signals(row, all, rules, stripCaptive),
+      changes: liquidityChanges(row, all, stripCaptive),
+      audit_queue: evidence,
+    };
     const content =
       format === "md"
-        ? buildReviewMemoMarkdown(row, all, rules, auditItems, stripCaptive)
-        : JSON.stringify(
-            {
-              observation: row,
-              signals: signals(row, all, rules, stripCaptive),
-              changes: liquidityChanges(row, all, stripCaptive),
-              audit_queue: auditItems,
-            },
-            null,
-            2
-          );
+        ? buildReviewMemoMarkdown(row, all, rules, evidence, stripCaptive)
+        : format === "csv"
+          ? csvText([{ ...row, signals: JSON.stringify(reviewRecord.signals),
+            changes: JSON.stringify(reviewRecord.changes), audit_queue: JSON.stringify(evidence) }])
+          : JSON.stringify(reviewRecord, null, 2);
+    const mime = { md: "text/markdown", json: "application/json", csv: "text/csv" };
     const url = URL.createObjectURL(
         new Blob([content], {
-          type: format === "md" ? "text/markdown;charset=utf-8" : "application/json",
+          type: mime[format] + ";charset=utf-8",
         })
       ),
       a = document.createElement("a");
     a.href = url;
-    a.download = `creditscope-${row.cik}-FY${row.fiscal_year}Q${row.fiscal_quarter}.${format}`;
+    a.download = `filing-to-funding-${row.cik}-FY${row.fiscal_year}Q${row.fiscal_quarter}.${format}`;
     a.click();
     URL.revokeObjectURL(url);
     setToast(`Exported ${format.toUpperCase()} analyst review record.`);
@@ -877,6 +882,8 @@ export default function Home() {
                   label: chosenLabel || chosenCik,
                   start_year: ingestStart,
                   end_year: ingestEnd,
+                  captcha_token: captchaToken,
+                  recheck: ingestRecheck,
                 }
               : {
                   industries: selectedSectors.join(","),
@@ -884,76 +891,64 @@ export default function Home() {
                   start_year: ingestStart,
                   end_year: ingestEnd,
                   top_n: ingestTopN,
+                  captcha_token: captchaToken,
                 }
           ),
         }
       );
       const payload = await res.json();
       if (!res.ok) throw Error(payload.error || "Unable to dispatch ingestion.");
+      if (payload.status === "already_available") {
+        setIngestOpen(false);
+        setToast(payload.message);
+        return;
+      }
       setActiveJob({
         request_id: payload.request_id,
         label: isCompany
           ? `Company ingest (${chosenLabel || chosenCik})`
-          : `Sector ingest (${sectorSummary})`,
+          : `Sector ingest (${payload.industries.map((sic: string) => secSectorMap[sic] || `SIC ${sic}`).join(", ")})`,
         status: "queued",
         conclusion: null,
         html_url: null,
       });
       refreshWorkflowHistory();
       setIngestOpen(false);
-      setToast("Dispatched Python GitHub Action.");
+      setToast(payload.skipped_industries?.length
+        ? `Request queued for missing data. Skipped ${payload.skipped_industries.length} already loaded industries.`
+        : "Request queued. Track progress in Pipeline runs.");
     } catch (err) {
       setIngestError(err instanceof Error ? err.message : "Dispatch failed.");
     } finally {
       setIngestSubmitting(false);
+      if (captchaToken) {
+        setCaptchaToken("");
+        setCaptchaAttempt((attempt) => attempt + 1);
+      }
     }
   }
-  async function rerunWorkflowEntry(entry: {
+  function rerunWorkflowEntry(entry: {
     kind: "company" | "sector";
     label: string;
     params: Record<string, string | number>;
   }) {
-    const p = entry.params || {};
-    try {
-      const isCompany = entry.kind === "company";
-      const res = await fetch(
-        isCompany ? "/api/ingest/company" : "/api/ingest/sector",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            isCompany
-              ? {
-                  cik: String(p.cik || ""),
-                  label: String(p.company || entry.label || p.cik || ""),
-                  start_year: Number(p.start_year || 2021),
-                  end_year: Number(p.end_year || 2026),
-                }
-              : {
-                  industries: String(p.industries || ""),
-                  industry_names: String(p.industry_names || ""),
-                  start_year: Number(p.start_year || 2021),
-                  end_year: Number(p.end_year || 2025),
-                  top_n: Number(p.top_n || 5),
-                }
-          ),
-        }
-      );
-      const payload = await res.json();
-      if (!res.ok) throw Error(payload.error || "Unable to re-dispatch workflow.");
-      setActiveJob({
-        request_id: payload.request_id,
-        label: entry.label,
-        status: "queued",
-        conclusion: null,
-        html_url: null,
-      });
-      setHistoryOpen(false);
-      refreshWorkflowHistory();
-      setToast(`Re-dispatched ${entry.label}.`);
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : "Unable to re-run workflow.");
+    const params = entry.params;
+    setIngestTab(entry.kind);
+    setIngestStart(Number(params.start_year || 2021));
+    setIngestEnd(Number(params.end_year || 2025));
+    if (entry.kind === "company") {
+      setChosenCik(String(params.cik || ""));
+      setChosenLabel(String(params.company || entry.label));
+      setTickerQuery("");
+      setTickerMatches([]);
+    } else {
+      setSelectedSectors(String(params.industries || "").split(",").filter(Boolean));
+      setIngestTopN(Number(params.top_n || 5));
     }
+    setIngestRecheck(false);
+    setIngestError("");
+    setHistoryOpen(false);
+    setIngestOpen(true);
   }
   const navigate = (v: View) => {
     setView(v);
@@ -973,15 +968,15 @@ export default function Home() {
         <a
           className="brand"
           href="/"
-          onMouseEnter={showTip("CreditScope — Reset view")}
+          onMouseEnter={showTip("Filing to Funding — Reset view")}
           onMouseLeave={hideTip}
-          aria-label="CreditScope home"
+          aria-label="Filing to Funding home"
         >
           <span className="brand-mark">
             <Layers3 size={23} />
           </span>
           <span className="brand-text">
-            Credit<span className="brand-light">Scope</span>
+            Filing to Funding
           </span>
         </a>
         <div
@@ -1075,46 +1070,15 @@ export default function Home() {
           </button>
           <button
             onClick={() => setInfo(true)}
-            onMouseEnter={showTip("Power BI & Neon connection details")}
+            onMouseEnter={showTip("Reports and exports")}
             onMouseLeave={hideTip}
-            aria-label="Power BI & connection"
+            aria-label="Reports and exports"
           >
             <ChartColumn size={19} />
-            <span className="nav-text">Power BI & connection</span>
+            <span className="nav-text">Reports and exports</span>
           </button>
         </nav>
         <div className="sidebar-bottom">
-          <div
-            className="source-note"
-            onMouseEnter={showTip(
-              data?.source === "neon"
-                ? "Neon connected (read-only reporting)"
-                : data?.source === "snapshot"
-                ? "SEC data snapshot preview"
-                : "Reporting view"
-            )}
-            onMouseLeave={hideTip}
-          >
-            <div className="source-icon">
-              <Database size={17} />
-            </div>
-            <div className="source-note-text">
-              <strong>
-                {data?.source === "neon"
-                  ? "Neon connected"
-                  : data?.source === "snapshot"
-                  ? "SEC data snapshot"
-                  : "Reporting view"}
-              </strong>
-              <p>
-                {data?.source === "neon"
-                  ? "Read-only reporting connection"
-                  : data?.source === "snapshot"
-                  ? "Dated preview"
-                  : "Connection pending"}
-              </p>
-            </div>
-          </div>
           <button
             className="help-button"
             onClick={() => setInfo(true)}
@@ -1214,37 +1178,11 @@ export default function Home() {
               Export data
             </button>
           </div>
-          <div
-            className={
-              "connection-banner " +
-              (data?.source === "neon" ? "connected" : "")
-            }
-          >
-            <div>
-              <Database size={17} />
-              <span>
-                <strong>
-                  {data?.source === "neon"
-                    ? "Live Neon reporting data"
-                    : data?.source === "snapshot"
-                    ? "SEC snapshot preview"
-                    : error
-                    ? "Connection unavailable"
-                    : "Connecting to Neon"}
-                </strong>
-                {data?.captured_at ? " · " + data.captured_at.slice(0, 10) : ""}
-                <span className="banner-desktop">
-                  {data?.source === "neon"
-                    ? " · Read-only connection"
-                    : " · Connect your database for live data"}
-                </span>
-              </span>
-            </div>
-            <button onClick={() => setInfo(true)}>
-              {data?.source === "neon" ? "Connection details" : "Connect Neon"}
-              <ChevronRight size={15} />
-            </button>
-          </div>
+          {data?.captured_at && (
+            <p className="muted-note">
+              {data.source === "snapshot" ? "Saved SEC data" : "SEC data updated"} ? {data.captured_at.slice(0, 10)}
+            </p>
+          )}
           <section className="filter-bar" aria-label="Dataset filters">
             {view === "overview" && (
               <>
@@ -1256,7 +1194,7 @@ export default function Home() {
                     setYZoom(1);
                     setYPanRatio(0);
                   }}>
-                    <option value="top">Top 8 by metric</option>
+                    <option value="peers">Sector peers</option>
                     <option value="all">All companies</option>
                     <option value="watchlist" disabled={!selected.length}>Watchlist{selected.length ? ` (${selected.length})` : ""}</option>
                   </select>
@@ -1340,7 +1278,7 @@ export default function Home() {
                         <div className="picker-section-label">
                           {secSearching
                             ? "Searching SEC EDGAR universe…"
-                            : `SEC EDGAR universe (${unloadedSecMatches.length} not in Neon)`}
+                            : `SEC EDGAR universe (${unloadedSecMatches.length} not yet loaded)`}
                         </div>
                         {unloadedSecMatches.map((m) => (
                           <button
@@ -1365,7 +1303,7 @@ export default function Home() {
                                 {m.ticker ? `${m.ticker} · ` : ""}
                                 {m.title}
                               </strong>
-                              <small>CIK {m.cik} · Click to ingest to Neon</small>
+                              <small>CIK {m.cik} · Add filing history</small>
                             </span>
                           </button>
                         ))}
@@ -1383,21 +1321,40 @@ export default function Home() {
                 </div>
               )}
             </div>
-            <label className="select-wrap">
-              <span className="sr-only">Industry</span>
-              <select
-                value={industry}
-                onChange={(e) => setIndustry(e.target.value)}
-              >
-                <option value="all">All industries</option>
-                {industries.map((sic) => (
-                  <option key={sic} value={sic}>
-                    {industryName(sic, all.find((r) => r.sic === sic)?.industry, secSectorMap)}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown size={15} />
-            </label>
+            <div className="industry-picker" ref={industryPickerRef}>
+              <button type="button" className="company-trigger" ref={industryTriggerRef}
+                aria-expanded={industryPicker} aria-controls={industryPicker ? "industry-options" : undefined}
+                disabled={!industries.length} onClick={() => setIndustryPicker(!industryPicker)}>
+                {industrySics === null || checkedIndustries.length === industries.length
+                  ? "All industries"
+                  : `${checkedIndustries.length} of ${industries.length} industries`}
+                <ChevronDown size={15} />
+              </button>
+              {industryPicker && (
+                <div className="picker-popover industry-popover" id="industry-options" role="group" aria-label="Industries">
+                  <div className="picker-meta">
+                    <button type="button" onClick={() => setIndustrySics(null)}>Select all</button>
+                    <button type="button" onClick={() => setIndustrySics([])}>Clear all</button>
+                  </div>
+                  <div className="industry-options">
+                    {industries.map((sic) => (
+                      <label key={sic}>
+                        <input type="checkbox" checked={checkedIndustries.includes(sic)} onChange={(event) => {
+                          const checked = event.target.checked;
+                          setIndustrySics((previous) => {
+                            const next = new Set(previous ?? industries);
+                            if (checked) next.add(sic);
+                            else next.delete(sic);
+                            return industries.every((code) => next.has(code)) ? null : [...next];
+                          });
+                        }} />
+                        {industryName(sic, all.find((row) => row.sic === sic)?.industry, secSectorMap)}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
             <div className="year-range">
               <label>
                 <span className="sr-only">First fiscal year</span>
@@ -1490,7 +1447,9 @@ export default function Home() {
               role="status"
             >
               <div className="job-banner-left">
-                {activeJob.status !== "completed" ? (
+                {["unconfirmed", "status_unavailable"].includes(activeJob.status) ? (
+                  <TriangleAlert size={16} />
+                ) : activeJob.status !== "completed" ? (
                   <LoaderCircle className="spin" size={16} />
                 ) : activeJob.conclusion === "success" ? (
                   <CircleCheck size={16} color="var(--text-green, #1c5b4a)" />
@@ -1499,7 +1458,7 @@ export default function Home() {
                 )}
                 <span>
                   <strong>{activeJob.label}</strong> ·{" "}
-                  {activeJob.status.replace("_", " ")}
+                  {activeJob.status.replaceAll("_", " ")}
                   {activeJob.conclusion
                     ? ` (${activeJob.conclusion.replace("_", " ")})`
                     : ""}
@@ -1593,7 +1552,7 @@ export default function Home() {
           {error && (
             <div className="error-panel" role="alert">
               <TriangleAlert size={25} />
-              <h2>Data connection needs attention</h2>
+              <h2>Financial data is unavailable</h2>
               <p>{error}</p>
               <button className="button button-white" onClick={readData}>
                 Try again
@@ -1603,12 +1562,8 @@ export default function Home() {
           {!loading && !error && !rows.length && (
             <div className="empty-panel">
               <Building2 size={30} />
-              <h2>{topView && filteredLatest.length ? "No latest values for this metric" : "No observations match these filters"}</h2>
-              <p>
-                {topView && filteredLatest.length
-                  ? "Choose another metric, or switch to All companies to see available history."
-                  : "Try another company selection, industry, or fiscal-year range."}
-              </p>
+              <h2>{industrySics?.length === 0 ? "Select an industry to continue" : "No observations match these filters"}</h2>
+              <p>Try another company selection, industry, or fiscal-year range.</p>
               <button className="button button-green" onClick={reset}>
                 Reset filters
               </button>
@@ -1622,10 +1577,8 @@ export default function Home() {
                     <section className="panel main-chart">
                       <div className="panel-heading">
                         <div>
-                          <h2>{topView ? `Top ${ranking.length} by ${dashboardMetrics[metric].toLowerCase()}` : "Financial position over time"}</h2>
-                          <p>{topView
-                            ? "Ranked by each company’s latest quarter in the selected range."
-                            : "Compare reported company-quarter values"}</p>
+                          <h2>Financial position over time</h2>
+                          <p>Compare reported company-quarter values</p>
                         </div>
                         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                           <div className="zoom-controls" role="group" aria-label="Chart Y-axis zoom">
@@ -1830,16 +1783,13 @@ export default function Home() {
                               <i
                                 style={{ background: colors[i % colors.length] }}
                               />
-                              {topView ? `${i + 1}. ` : ""}{shortName(c.company)}
-                              {topView && ` · ${metric === "cash_to_current_debt" ? ratio(dashboardMetricValue(c, metric, stripCaptive)) : money(dashboardMetricValue(c, metric, stripCaptive))}`}
+                              {shortName(c.company)}
                             </button>
                           );
                         })}
                       </div>
                       <div className="panel-footnote">
-                        {topView
-                          ? `Showing ${chartCompanies.length} of ${filteredLatest.length} companies in the selected range. Ranking uses the largest group with the same metric definition and scope.`
-                          : `Showing ${chartCompanies.length} of ${latest.length} companies in the selected range.`}
+                        {`Showing ${chartCompanies.length} of ${latest.length} companies in the selected range.`}
                         {missingChartCompanies > 0 && (
                           <> {missingChartCompanies} {missingChartCompanies === 1 ? "company has" : "companies have"} no comparable values for this metric.</>
                         )}
@@ -2102,7 +2052,7 @@ export default function Home() {
                       <p>
                         {reviewRows.length} flagged rows ·{" "}
                         {rows.length - reviewRows.length} complete rows ·
-                        Missing values mean CreditScope has no verified value for that metric and period.
+                        Missing values mean Filing to Funding has no verified value for that metric and period.
                       </p>
                     </div>
                     <span className="quality-pill">Mapping review</span>
@@ -2237,10 +2187,14 @@ export default function Home() {
               )}
             </>
           )}
+          {!loading && !error && view === "overview" && (
+            <StressPanel latest={latest} history={all} selectHistorical={selectRows}
+              canReplay={data?.source === "live"} focus={setFocused} />
+          )}
           <footer className="page-footer">
             <span>
               <Layers3 size={15} />
-              CreditScope<span className="dot-separator">·</span>Evidence behind
+              Filing to Funding<span className="dot-separator">·</span>Evidence behind
               the overview.
             </span>
             <span>Retrospective screening · No lending recommendation</span>
@@ -2273,35 +2227,7 @@ export default function Home() {
       )}
       {info && (
         <Modal title="Your data workspace" close={() => setInfo(false)}>
-          <div className="modal-source">
-            <Database size={22} />
-            <div>
-              <strong>
-                {data?.source === "neon"
-                  ? "Connected to Neon"
-                  : data?.source === "snapshot"
-                  ? "Using the SEC snapshot"
-                  : "Neon connection pending"}
-              </strong>
-              <span>
-                {data?.source === "neon"
-                  ? "Server-side reporting query"
-                  : data?.source === "snapshot"
-                  ? "Saved extract from " + data.captured_at
-                  : "Server-side reporting connection"}
-              </span>
-            </div>
-          </div>
-          <p>
-            To read your database, configure <code>NEON_DATABASE_URL</code> as a
-            server-side secret for this site and restart the server. Use a role
-            with SELECT access to <code>public.v_sector_financials</code>.
-          </p>
-          <p>
-            GitHub Actions secrets do not automatically connect this website to
-            Neon. Your connection string is never sent to the browser.
-          </p>
-          <h3>1. As-is report download</h3>
+          <h3>Dashboard report</h3>
           <p style={{ marginBottom: 8 }}>
             Download a ready-to-view report with KPIs, tables, alerts, and SEC
             filing links:
@@ -2316,29 +2242,8 @@ export default function Home() {
               <ArrowDownToLine size={15} />
               Download report as-is (.html / Print PDF)
             </button>
-            {pbitAvailable.available ? (
-              <a
-                className="button button-white"
-                href="/api/powerbi/template"
-                download={pbitAvailable.filename || "creditscope-report.pbit"}
-              >
-                <ArrowDownToLine size={15} />
-                Download Power BI Report ({pbitAvailable.filename})
-              </a>
-            ) : (
-              <span style={{ fontSize: 12, color: "var(--muted)", alignSelf: "center" }}>
-                Power BI Desktop template (<code>.pbit</code>) not bundled yet —
-                save one to <code>credit-monitor-web/public/creditscope-report.pbit</code> to
-                enable <code>.pbit</code> downloads.
-              </span>
-            )}
           </div>
-          <h3>2. Data file &amp; Power BI connection</h3>
-          <p style={{ marginBottom: 8 }}>
-            Download raw filtered observations or connect Power BI Desktop
-            directly to Neon (<code>public.v_watchlist_financials</code> &amp;{" "}
-            <code>public.v_sector_financials</code>):
-          </p>
+          <h3>Filtered data</h3>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "8px 0 14px" }}>
             <button
               type="button"
@@ -2358,26 +2263,6 @@ export default function Home() {
               <ArrowDownToLine size={15} />
               Download data (.json)
             </button>
-            {data?.source === "neon" && (
-              <>
-                <a
-                  className="button button-white"
-                  href="/api/powerbi/pbids"
-                  download="creditscope-neon.pbids"
-                >
-                  <ArrowDownToLine size={15} />
-                  Power BI connection (.pbids)
-                </a>
-                <a
-                  className="button button-white"
-                  href="/api/powerbi/pbids?format=pq"
-                  download="creditscope-powerquery.pq"
-                >
-                  <ArrowDownToLine size={15} />
-                  Power Query (.pq)
-                </a>
-              </>
-            )}
           </div>
           <div className="section-callout">
             <TriangleAlert size={20} />
@@ -2450,9 +2335,9 @@ export default function Home() {
                 <p>
                   A missing value can mean the company did not disclose it at the required level,
                   the filing used a tag we could not verify, or a prior period is needed to calculate it.
-                  Recheck SEC Company Facts to see whether CreditScope can fill the gap.
+                  {localRecheck && " Recheck SEC Company Facts to see whether Filing to Funding can fill the gap."}
                 </p>
-                <button
+                {localRecheck && <button
                   className="button button-green"
                   type="button"
                   onClick={() => {
@@ -2464,13 +2349,14 @@ export default function Home() {
                     setIngestStart(focused.fiscal_year);
                     setIngestEnd(focused.fiscal_year);
                     setIngestError("");
+                    setIngestRecheck(true);
                     setFocused(null);
                     setIngestOpen(true);
                   }}
                 >
                   <RefreshCw size={16} />
                   Recheck company data
-                </button>
+                </button>}
                 {auditLoading && <p>Loading filing evidence…</p>}
                 {auditItems.map((item, index) => (
                   <details className="audit-candidate" key={`${item.dataset_signature}-${item.field}-${index}`}>
@@ -2680,6 +2566,7 @@ export default function Home() {
               <button
                 className="button button-white"
                 onClick={() => exportMemo(focused, "md")}
+                disabled={auditLoading}
               >
                 <ArrowDownToLine size={15} />
                 Export review memo (.md)
@@ -2687,9 +2574,14 @@ export default function Home() {
               <button
                 className="button button-white"
                 onClick={() => exportMemo(focused, "json")}
+                disabled={auditLoading}
               >
                 <ArrowDownToLine size={15} />
                 Export JSON
+              </button>
+              <button className="button button-white" onClick={() => exportMemo(focused, "csv")} disabled={auditLoading}>
+                <ArrowDownToLine size={15} />
+                Export CSV
               </button>
             </div>
           </Modal>
@@ -2712,7 +2604,7 @@ export default function Home() {
             <button
               className={"toggle-pill " + (ingestTab === "sector" ? "active" : "")}
               type="button"
-              onClick={() => setIngestTab("sector")}
+              onClick={() => { setIngestRecheck(false); setIngestTab("sector"); }}
             >
               Full SEC Sector (SIC)
             </button>
@@ -2726,6 +2618,7 @@ export default function Home() {
                     placeholder="e.g., AAPL, TSLA, or 0000320193"
                     value={tickerQuery}
                     onChange={(e) => {
+                      setIngestRecheck(false);
                       setTickerQuery(e.target.value);
                       if (/^\d{1,10}$/.test(e.target.value.trim())) {
                         setChosenCik(e.target.value.trim());
@@ -2741,6 +2634,7 @@ export default function Home() {
                         type="button"
                         key={m.cik + "-" + m.ticker}
                         onClick={() => {
+                          setIngestRecheck(false);
                           setChosenCik(m.cik);
                           setChosenLabel(
                             m.ticker ? `${m.ticker} — ${m.title}` : m.title
@@ -2763,7 +2657,7 @@ export default function Home() {
                     required
                     placeholder="10-digit SEC CIK"
                     value={chosenCik}
-                    onChange={(e) => setChosenCik(e.target.value)}
+                    onChange={(e) => { setIngestRecheck(false); setChosenCik(e.target.value); }}
                   />
                 </label>
                 {cikAvailability && (
@@ -2836,6 +2730,8 @@ export default function Home() {
                     <div style={{ padding: "10px 12px", fontSize: 12, color: "var(--muted)" }}>
                       Loading SEC industry directory…
                     </div>
+                  ) : !secSectors.length ? (
+                    <p className="muted-note">The SEC industry directory is unavailable. Try reopening this dialog after the connection is restored.</p>
                   ) : filteredSecSectors.length > 0 ? (
                     filteredSecSectors.map((s) => {
                       const isPicked = selectedSectors.includes(s.sic);
@@ -2865,7 +2761,6 @@ export default function Home() {
                             </small>
                           </span>
                           <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span className="mono">SIC {s.sic}</span>
                             {isPicked && <Check size={14} color="var(--text-green, #1c5b4a)" />}
                           </span>
                         </button>
@@ -2914,11 +2809,13 @@ export default function Home() {
             <div className="section-callout">
               <ShieldCheck size={18} />
               <p>
-                Dispatches an async Python GitHub Action using server-side{" "}
-                <code>GH_TOKEN</code>. All XBRL parsing, <code>Decimal</code>{" "}
-                checks, and Neon writes stay in Python.
+                {ingestRecheck
+                  ? "Recheck this company’s filing data even if its quarters are already loaded."
+                  : "Filing to Funding checks the requested years and ranks first. Requests for missing data are processed in the background."}
+                {captchaSiteKey && " Complete human verification to request missing data."}
               </p>
             </div>
+            {captchaSiteKey && <IngestCaptcha key={captchaAttempt} siteKey={captchaSiteKey} onToken={setCaptchaToken} />}
             {ingestError && (
               <p className="negative" style={{ fontSize: 13 }}>
                 {ingestError}
@@ -2935,7 +2832,7 @@ export default function Home() {
                   (ingestTab === "sector" && selectedSectors.length === 0)
                 }
               >
-                {ingestSubmitting ? "Dispatching…" : "Dispatch Python workflow"}
+                {ingestSubmitting ? "Checking request…" : ingestRecheck ? "Recheck company data" : "Request data"}
               </button>
               <button
                 className="button button-white"
@@ -2978,7 +2875,7 @@ export default function Home() {
                 GitHub Actions: {(actionsStatus?.status || "checking").replace("_", " ")}
               </a>
               <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                Live runs + saved parameters
+                GitHub runs and saved requests. Unconfirmed requests have no matching run.
               </span>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -3011,7 +2908,7 @@ export default function Home() {
           ) : (
             <div className="history-list">
               {workflowHistory.map((run) => {
-                const st = run.status || "queued";
+                const st = run.status || "status_unavailable";
                 const conc = run.conclusion;
                 const badgeClass =
                   st !== "completed"
@@ -3021,7 +2918,7 @@ export default function Home() {
                     : "fail";
                 const badgeText =
                   st !== "completed"
-                    ? st.replace("_", " ")
+                    ? st.replaceAll("_", " ")
                     : (conc || "completed").replace("_", " ");
                 const paramEntries = Object.entries(run.params || {}).filter(
                   ([, v]) => v !== "" && v != null
@@ -3078,7 +2975,7 @@ export default function Home() {
                           onClick={() => rerunWorkflowEntry(run)}
                         >
                           <RefreshCw size={11} />
-                          Re-run
+                          Request again
                         </button>
                       )}
                     </div>

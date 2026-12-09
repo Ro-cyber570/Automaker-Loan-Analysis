@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { GET } from "../app/api/financials/route.ts";
 import { GET as auditGet } from "../app/api/audit/[accession]/route.ts";
+import { GET as sectorsGet } from "../app/api/sectors/route.ts";
 import { GET as pbidsGet } from "../app/api/powerbi/pbids/route.ts";
 import { POST as ingestCompanyPost } from "../app/api/ingest/company/route.ts";
 import { POST as ingestSectorPost } from "../app/api/ingest/sector/route.ts";
+import { hasRequestedCoverage, verifyIngestionCaptcha } from "../lib/ingest.server.ts";
+import { projectCashShortfall } from "../lib/stress.ts";
 import {
   buildDashboardReportHtml,
   buildReviewMemoMarkdown,
@@ -18,15 +21,17 @@ import {
   screeningPeriodKey,
   screeningRuleLabels,
   signals,
-  topDashboardCompanies,
 } from "../lib/financials.ts";
 
 test("reporting route requires a connection or explicitly selected preview", async () => {
+  const request = new Request("http://localhost/api/financials");
   delete process.env.NEON_DATABASE_URL;
   delete process.env.SEC_SNAPSHOT_PREVIEW;
-  assert.equal((await GET()).status, 503);
+  const unavailable = await GET(request);
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).error, "Financial data is currently unavailable. Try again shortly.");
   process.env.SEC_SNAPSHOT_PREVIEW = "1";
-  const response = await GET();
+  const response = await GET(request);
   assert.equal(response.status, 200);
   const data = await response.json();
   assert.equal(data.source, "snapshot");
@@ -38,7 +43,54 @@ test("reporting route requires a connection or explicitly selected preview", asy
   assert.notEqual(money(0), money(null));
   assert.throws(() => normalizeRows([{ ...missing, filing_url: "https://example.com" }]));
   process.env.NEON_DATABASE_URL = "invalid";
-  assert.equal((await GET()).status, 503);
+  assert.equal((await GET(request)).status, 503);
+});
+
+test("point-in-time requests reject invalid dates and require filing history", async () => {
+  delete process.env.NEON_DATABASE_URL;
+  const request = (cutoff) => new Request(`http://localhost/api/financials?as_of=${cutoff}`);
+  assert.equal((await GET(request("2025-02-30"))).status, 400);
+  assert.equal((await GET(request("2025-02-28"))).status, 503);
+});
+
+test("industry lookup uses the SEC directory and does not offer preset industries on failure", async (t) => {
+  const previousAgent = process.env.SEC_USER_AGENT;
+  t.after(() => {
+    if (previousAgent === undefined) delete process.env.SEC_USER_AGENT;
+    else process.env.SEC_USER_AGENT = previousAgent;
+  });
+  process.env.SEC_USER_AGENT = "CreditScope tests test@example.com";
+  const secFetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+  const request = new Request("https://example.com/api/sectors?q=semiconductor");
+  assert.equal((await sectorsGet(request)).status, 503);
+  secFetch.mock.mockImplementation(async () => new Response(
+    "<table><tr><td>3674</td><td>Office of Manufacturing</td><td>SEMICONDUCTORS</td></tr></table>"
+  ));
+  const directory = await (await sectorsGet(request)).json();
+  assert.equal(directory.source, "sec");
+  assert.deepEqual(directory.items.map((industry) => industry.title), ["Semiconductors"]);
+});
+
+test("shortfall uses four consecutive compatible quarters and worsens negative cash flow", () => {
+  const values = { cik: "0000000001", cash_usd_m: 10, current_debt_usd_m: 100,
+    cash_basis: "cash_and_equivalents", debt_basis: "consolidated_current_debt",
+    ocf_basis: "ocf_total", capex_basis: "capex_ppe", ocf_quarter_usd_m: -10,
+    capex_quarter_usd_m: 5, data_status: "complete" };
+  const latest = { ...values, fiscal_year: 2025, fiscal_quarter: 1 };
+  const rows = [2, 3, 4].map((quarter) => ({ ...values, fiscal_year: 2024, fiscal_quarter: quarter })).concat(latest);
+  const assumptions = { ocfShockPct: -50, capexFloorPct: 100, rateShockBps: 500, rolloverPct: 80 };
+  const result = projectCashShortfall(latest, rows, assumptions);
+  assert.equal(result.ttmFcf, -60);
+  assert.ok(Math.abs(result.shortfall - 94) < 1e-9);
+  assert.ok(Math.abs(result.baselineCash - -70) < 1e-9);
+  assert.equal(result.extraInterest, 4);
+  assert.deepEqual(result.quarters.map((row) => row.fiscal_quarter), [2, 3, 4, 1]);
+  assert.match(projectCashShortfall(latest, rows.slice(1), assumptions).reason, /FY2024 Q2 has no observation/);
+  const incompatible = { ...rows[0], capex_basis: "capex_ppe_and_intangibles" };
+  const limited = projectCashShortfall(latest, [incompatible, ...rows.slice(1)], assumptions);
+  assert.match(limited.reason, /Compatible.*CapEx/);
+  assert.equal(limited.evidence, incompatible);
+  assert.match(projectCashShortfall(latest, [{ ...rows[0], data_status: "review" }, ...rows.slice(1)], assumptions).reason, /review/);
 });
 
 test("screening handles threshold equality and missing comparative quarters", () => {
@@ -54,6 +106,43 @@ test("screening handles threshold equality and missing comparative quarters", ()
 test("CSV keeps nulls empty, actual zeros numeric and filing notes quoted", () => {
   assert.equal(csvText([{cash:null, debt:0, note:'a,"b"', value:-1}]),
     '"cash","debt","note","value"\r\n"","0","a,""b""","-1"');
+});
+
+test("duplicate requests require every requested quarter, sector and rank", () => {
+  const rows = [1, 2, 3, 4].map(fiscal_quarter => ({ sic: "3711", fiscal_year: 2025, fiscal_quarter, revenue_rank: 1 }));
+  assert.equal(hasRequestedCoverage(rows, 2025, 2025), true);
+  assert.equal(hasRequestedCoverage(rows.slice(0, 3), 2025, 2025), false);
+  assert.equal(hasRequestedCoverage(rows, 2024, 2025), false);
+  assert.equal(hasRequestedCoverage(rows, 2025, 2025, ["3711"], 1), true);
+  assert.equal(hasRequestedCoverage(rows, 2025, 2025, ["3711"], 2), false);
+  assert.equal(hasRequestedCoverage(rows, 2025, 2025, ["3711", "2834"], 1), false);
+});
+
+test("hosted ingestion fails closed and checks the CAPTCHA action and hostname", async (t) => {
+  const keys = ["NODE_ENV", "TURNSTILE_SECRET_KEY", "TURNSTILE_HOSTNAME"];
+  const saved = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, index) => {
+    if (saved[index] === undefined) delete process.env[key];
+    else process.env[key] = saved[index];
+  }));
+  process.env.NODE_ENV = "production";
+  delete process.env.TURNSTILE_SECRET_KEY;
+  await assert.rejects(verifyIngestionCaptcha("token"), { status: 503 });
+  process.env.TURNSTILE_SECRET_KEY = "test-secret";
+  process.env.TURNSTILE_HOSTNAME = "creditscope.example";
+  await assert.rejects(verifyIngestionCaptcha(""), { status: 403 });
+  let claim = { success: true, action: "ingest", hostname: "creditscope.example" };
+  const verification = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+    assert.equal(options.body.get("response"), "token");
+    return Response.json(claim);
+  });
+  await verifyIngestionCaptcha("token");
+  claim = { ...claim, action: "login" };
+  await assert.rejects(verifyIngestionCaptcha("token"), { status: 403 });
+  claim = { ...claim, action: "ingest", hostname: "other.example" };
+  await assert.rejects(verifyIngestionCaptcha("token"), { status: 403 });
+  assert.equal(verification.mock.callCount(), 3);
 });
 
 test("custom screening uses the exact issuer and quarter, preserves zero, and honors comparisons", () => {
@@ -88,23 +177,6 @@ test("an edited cash-flow streak requires consecutive quarters across fiscal yea
   assert.equal(signals(row, [row, prior, third], rules)[0].kind, "cashflow");
   assert.deepEqual(signals(row, [row, third], rules), []);
   assert.deepEqual(signals(row, [prior, { ...third, ocf_basis: "ocf_continuing_ops" }], rules), []);
-});
-
-test("overview ranks at most eight companies on their latest observation in the selected metric", () => {
-  const latest = Array.from({ length: 10 }, (_, i) => ({
-    cik: String(i), company: `Company ${i}`, period_end: "2025-12-31",
-    cash_usd_m: i, free_cash_flow_usd_m: -i,
-    cash_basis: "cash_and_equivalents", ocf_basis: "ocf_total", capex_basis: "capex_ppe",
-  }));
-  const older = { ...latest[0], period_end: "2025-09-30", cash_usd_m: 100 };
-  const missing = { ...latest[9], cash_usd_m: null };
-  const rows = companies([older, ...latest.slice(0, 9), missing]);
-  const cash = topDashboardCompanies(rows, "cash_usd_m", false);
-  assert.deepEqual(cash.map(({ value }) => value), [8, 7, 6, 5, 4, 3, 2, 1]);
-  const fcf = topDashboardCompanies(rows, "free_cash_flow_usd_m", false);
-  assert.deepEqual(fcf.map(({ row }) => row.cik), ["0", "1", "2", "3", "4", "5", "6", "7"]);
-  assert.equal(topDashboardCompanies([...rows, { ...latest[9], cik: "11", cash_usd_m: 999,
-    cash_basis: "cash_excl_time_deposits" }], "cash_usd_m", false)[0].value, 8);
 });
 
 test("a newly triggered flag requires a comparable prior-quarter result", () => {
@@ -210,9 +282,9 @@ test("watchlist normalization, captive strip, basis change guard, and memo expor
     stripCaptive: true,
     start: 2025,
     end: 2025,
-    source: "neon",
+    source: "live",
   });
-  assert.match(html, /CreditScope Financial Monitor Report/);
+  assert.match(html, /Filing to Funding Financial Monitor Report/);
   assert.match(html, /Ford Motor/);
   assert.match(html, /Industrial-only liquidity active/);
 });
@@ -245,15 +317,9 @@ test("audit and ingest API routes enforce strict input validation", async () => 
   );
   assert.equal(badSector.status, 400);
 
-  delete process.env.NEON_DATABASE_URL;
-  assert.equal((await pbidsGet(new Request("http://localhost/api/powerbi/pbids"))).status, 503);
-  process.env.NEON_DATABASE_URL = "postgresql://secret_user:secret_pass@ep-demo.us-east-2.aws.neon.tech/neondb?sslmode=require";
-  const pbidsRes = await pbidsGet(new Request("http://localhost/api/powerbi/pbids"));
-  assert.equal(pbidsRes.status, 200);
-  const pbidsText = await pbidsRes.text();
-  assert.ok(!pbidsText.includes("secret_user") && !pbidsText.includes("secret_pass"));
-  const pbidsJson = JSON.parse(pbidsText);
-  assert.equal(pbidsJson.connections[0].details.protocol, "postgresql");
-  assert.equal(pbidsJson.connections[0].details.address.server, "ep-demo.us-east-2.aws.neon.tech");
-  assert.equal(pbidsJson.connections[0].details.address.database, "neondb");
+  for (const suffix of ["", "?format=pq"]) {
+    const response = await pbidsGet(new Request("http://localhost/api/powerbi/pbids" + suffix));
+    assert.equal(response.status, 404);
+    assert.equal(await response.text(), "");
+  }
 });

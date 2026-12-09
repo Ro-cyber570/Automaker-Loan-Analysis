@@ -1,4 +1,5 @@
 import { dispatchWorkflow } from "../../../../lib/github.server.ts";
+import { captchaRequired, unloadedIndustries, verifyIngestionCaptcha } from "../../../../lib/ingest.server.ts";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -12,9 +13,11 @@ export async function POST(request: Request) {
     start_year?: number;
     end_year?: number;
     top_n?: number;
+    captcha_token?: string;
   };
   try {
     body = await request.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
   } catch {
     return Response.json({ error: "Invalid JSON payload." }, { status: 400, headers });
   }
@@ -51,12 +54,19 @@ export async function POST(request: Request) {
   }
   try {
     const uniqueSics = [...new Set(sics)];
-    const names = String(body.industry_names || "").trim() || uniqueSics.join(", ");
+    const pendingSics = await unloadedIndustries(uniqueSics, startYear, endYear, topN);
+    if (!pendingSics.length) {
+      return Response.json({ status: "already_available", industries: uniqueSics, message: "The requested industry ranks and fiscal years are already loaded." }, { headers });
+    }
+    await verifyIngestionCaptcha(body.captcha_token);
+    const skippedSics = uniqueSics.filter((sic) => !pendingSics.includes(sic));
+    const industries = pendingSics.join(",");
+    const names = (captchaRequired() || skippedSics.length ? "" : String(body.industry_names || "").trim().slice(0, 160)) || pendingSics.join(", ");
     const result = await dispatchWorkflow(
       "load-sectors-to-neon.yml",
       "Sector request",
       {
-        industries: uniqueSics.join(","),
+        industries,
         start_year: String(startYear),
         end_year: String(endYear),
         top_n: String(topN),
@@ -66,7 +76,7 @@ export async function POST(request: Request) {
         kind: "sector",
         label: `Sector ingest (${names})`,
         params: {
-          industries: uniqueSics.join(","),
+          industries,
           industry_names: names,
           start_year: startYear,
           end_year: endYear,
@@ -75,7 +85,7 @@ export async function POST(request: Request) {
       }
     );
     return Response.json(
-      { ...result, industries: uniqueSics, status: "queued" },
+      { ...result, industries: pendingSics, skipped_industries: skippedSics, status: "queued" },
       { status: 202, headers }
     );
   } catch (err) {

@@ -1,4 +1,5 @@
 import { dispatchWorkflow } from "../../../../lib/github.server.ts";
+import { captchaRequired, companyAlreadyLoaded, verifyIngestionCaptcha } from "../../../../lib/ingest.server.ts";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -6,9 +7,10 @@ export const runtime = "nodejs";
 const headers = { "Cache-Control": "private, no-store" };
 
 export async function POST(request: Request) {
-  let body: { cik?: string; label?: string; start_year?: number; end_year?: number };
+  let body: { cik?: string; label?: string; start_year?: number; end_year?: number; captcha_token?: string; recheck?: boolean };
   try {
     body = await request.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
   } catch {
     return Response.json({ error: "Invalid JSON payload." }, { status: 400, headers });
   }
@@ -34,6 +36,11 @@ export async function POST(request: Request) {
     );
   }
   try {
+    const covered = await companyAlreadyLoaded(cik, startYear, endYear);
+    if (covered && !(body.recheck === true && !captchaRequired())) {
+      return Response.json({ status: "already_available", cik, message: "This company already has quarterly data for the requested years." }, { headers });
+    }
+    await verifyIngestionCaptcha(body.captcha_token);
     const agent = process.env.SEC_USER_AGENT?.trim();
     if (agent && agent.includes("@")) {
       try {
@@ -73,7 +80,7 @@ export async function POST(request: Request) {
         // Proceed with GitHub workflow dispatch if SEC precheck times out
       }
     }
-    const labelText = String(body.label || "").trim() || `CIK ${cik}`;
+    const labelText = (captchaRequired() ? "" : String(body.label || "").trim().slice(0, 100)) || `CIK ${cik}`;
     const result = await dispatchWorkflow(
       "ingest-company-to-neon.yml",
       "Company request",

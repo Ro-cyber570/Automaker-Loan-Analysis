@@ -17,6 +17,7 @@ WORKFLOW = "Sector quarterly financials"
 ARTIFACT = "sector-financials"
 BRANCH = "main"
 MIGRATIONS_PATH = Path(__file__).resolve().parents[1] / "sql" / "migrations.sql"
+VIEWS_PATH = MIGRATIONS_PATH.with_name("views.sql")
 
 
 class Redirect(HTTPRedirectHandler):
@@ -86,12 +87,13 @@ def unpack(content, folder):
         "manifest.json",
     }
     with zipfile.ZipFile(io.BytesIO(content)) as bundle:
-        if set(bundle.namelist()) != expected or len(bundle.namelist()) != len(expected):
+        names = bundle.namelist()
+        if set(names) not in (expected, expected | {"company-history.csv"}) or len(names) != len(set(names)):
             raise ValueError("Unexpected source artifact contents.")
         if sum(x.file_size for x in bundle.infolist()) > 100_000_000:
             raise ValueError("Uncompressed artifact is too large.")
         folder.mkdir(parents=True, exist_ok=True)
-        for name in expected:
+        for name in names:
             (folder / name).write_bytes(bundle.read(name))
 
 
@@ -131,17 +133,11 @@ def already_loaded(url, settings):
 
 
 def apply_migrations(cur):
-    if MIGRATIONS_PATH.exists():
-        cur.execute(MIGRATIONS_PATH.read_text(encoding="utf8"))
+    cur.execute(MIGRATIONS_PATH.read_text(encoding="utf8"))
 
 
 def _company_fact_update_clause_strings(fact_cols):
     skip = {"cik", "fiscal_year", "fiscal_quarter"}
-    preserve_meta = {
-        "company", "sic", "industry", "period_end", "accession", "filing_date",
-        "filing_url", "source_mode", "source_run_id", "api_verified_fields",
-        "data_status", "review",
-    }
     group_guards = {
         "cash_usd_m": "cash_usd_m",
         "cash_source_tag": "cash_usd_m",
@@ -181,7 +177,7 @@ def _company_fact_update_clause_strings(fact_cols):
                 f"WHEN EXCLUDED.{g} IS NOT NULL THEN EXCLUDED.{col} "
                 f"ELSE company_quarterly_facts.{col} END"
             )
-        elif col in preserve_meta or True:
+        else:
             clauses.append(
                 f"{col} = CASE WHEN EXCLUDED.source_mode = 'sector_fsds' THEN EXCLUDED.{col} "
                 f"WHEN company_quarterly_facts.source_mode = 'sector_fsds' THEN company_quarterly_facts.{col} "
@@ -210,7 +206,9 @@ def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds")
         "cash_basis", "debt_basis", "ocf_basis", "capex_basis",
         "api_verified_fields", "data_status", "review", "industrial_cash_source",
     ]
+    fact_cols.extend(data.SOLVENCY_MONEY)
     all_cols = fact_cols + ["source_mode", "source_run_id"]
+    version_cols = all_cols + ["filing_form", "available_date"]
     dedup = {}
     version_rows = []
     for row in rows:
@@ -224,24 +222,26 @@ def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds")
             enriched.setdefault("capex_source_accession", None)
             enriched.setdefault("capex_source_filing_date", None)
             enriched.setdefault("capex_source_url", None)
-        tuple_val = tuple(enriched[c] for c in fact_cols) + (source_mode, run_id)
-        dedup[(row["cik"], row["fiscal_year"], row["fiscal_quarter"])] = tuple_val
-        version_rows.append(tuple_val)
+        tuple_val = tuple(enriched.get(c) for c in fact_cols) + (source_mode, run_id)
+        form = row.get("filing_form", "10-K" if row["fiscal_quarter"] == 4 else "10-Q")
+        if not form.endswith("/A"):
+            dedup[(row["cik"], row["fiscal_year"], row["fiscal_quarter"])] = tuple_val
+        version_rows.append(tuple_val + (form, row.get("available_date", row["filing_date"])))
 
     # 1. Retain append-only version history by (cik, fiscal_year, fiscal_quarter, accession, source_mode).
     version_pk = {"cik", "fiscal_year", "fiscal_quarter", "accession", "source_mode"}
     version_updates = sql.SQL(", ").join(
         sql.SQL("{}=EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c))
-        for c in all_cols
+        for c in version_cols
         if c not in version_pk
     )
     version_stmt = sql.SQL(
         "INSERT INTO public.company_filing_versions ({}) VALUES ({}) "
         "ON CONFLICT (cik, fiscal_year, fiscal_quarter, accession, source_mode) "
-        "DO UPDATE SET {}, captured_at=now()"
+        "DO UPDATE SET {} WHERE company_filing_versions.available_date IS NULL"
     ).format(
-        sql.SQL(", ").join(map(sql.Identifier, all_cols)),
-        sql.SQL(", ").join(sql.Placeholder() for _ in all_cols),
+        sql.SQL(", ").join(map(sql.Identifier, version_cols)),
+        sql.SQL(", ").join(sql.Placeholder() for _ in version_cols),
         version_updates,
     )
     cur.executemany(version_stmt, version_rows)
@@ -261,8 +261,14 @@ def upsert_company_quarterly_facts(cur, rows, run_id, source_mode="sector_fsds")
 
 def create_reporting_views(cur):
     cur.execute(
-        "CREATE OR REPLACE VIEW public.v_sector_financials AS "
-        "SELECT * FROM public.sector_financials WHERE is_selected"
+        """
+        DO $$ BEGIN
+          IF to_regclass('public.sector_financials') IS NOT NULL THEN
+            CREATE OR REPLACE VIEW public.v_sector_financials AS
+            SELECT * FROM public.sector_financials WHERE is_selected;
+          END IF;
+        END $$;
+        """
     )
     cur.execute(
         """
@@ -314,7 +320,13 @@ def create_reporting_views(cur):
           q.capex_source_accession,
           q.capex_source_filing_date,
           q.capex_source_url,
-          q.industrial_cash_source
+          q.industrial_cash_source,
+          q.long_term_debt_usd_m,
+          q.current_assets_usd_m,
+          q.current_liabilities_usd_m,
+          q.ebit_usd_m,
+          q.interest_expense_usd_m,
+          q.da_usd_m
         FROM public.company_quarterly_facts AS q
         LEFT JOIN public.sector_annual_membership AS m
           ON m.sic = q.sic
@@ -323,9 +335,10 @@ def create_reporting_views(cur):
          AND m.is_selected
         """
     )
+    cur.execute(VIEWS_PATH.read_text(encoding="utf8"))
 
 
-def load(url, settings, rows, manifest, run, validation=None, rankings=None):
+def load(url, settings, rows, manifest, run, validation=None, rankings=None, candidates=(), history=()):
     import psycopg
     from psycopg import sql
 
@@ -369,7 +382,8 @@ def load(url, settings, rows, manifest, run, validation=None, rankings=None):
         tuple(row[k] for k in data.FIELDS) + (True, run["id"], sig)
         for row in rows
     ]
-    sic_by_accession = {row["accession"]: row["sic"] for row in rows}
+    all_facts = [*rows, *history]
+    sic_by_accession = {row["accession"]: row["sic"] for row in all_facts}
     validation = validation or {}
     recovery_items = validation.get("recovery_queue", [])
     coverage_json = json.dumps(validation.get("metric_coverage", {}))
@@ -446,7 +460,21 @@ def load(url, settings, rows, manifest, run, validation=None, rankings=None):
                         for item in recovery_items
                     ],
                 )
-            upsert_company_quarterly_facts(cur, rows, run["id"], source_mode="sector_fsds")
+            upsert_company_quarterly_facts(cur, all_facts, run["id"], source_mode="sector_fsds")
+            cur.executemany(
+                """
+                INSERT INTO public.sector_revenue_filing_facts (
+                  sic, ranking_year, cik, revenue_source_accession, revenue_filing_date,
+                  annual_revenue_usd_m, revenue_source_url
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
+                """,
+                [
+                    (r["sic"], int(r["ranking_year"]), r["cik"], r["revenue_source_accession"],
+                     r["revenue_filing_date"], r["annual_revenue_usd_m"], r["revenue_source_url"])
+                    for r in candidates if r["eligibility"] == "eligible"
+                ],
+            )
             if rankings:
                 cur.execute(
                     "UPDATE public.sector_annual_membership SET is_selected=false, revenue_rank=NULL "
@@ -600,6 +628,7 @@ def main():
         if selected is None:
             raise TimeoutError("Extraction exceeded the 130-minute wait limit.")
     rows, manifest = data.load_csv_bundle(folder, settings)
+    history = data.load_continuous_history(folder, manifest, rows)
     data.note(
         f"Selected [source run #{selected['run_number']}]({selected['html_url']}). Revalidated {len(rows)} rows, annual ranking membership and CSV checksums."
     )
@@ -614,7 +643,10 @@ def main():
     with (folder / "annual-rankings.csv").open(encoding="utf8", newline="") as handle:
         import csv as _csv
         rankings = list(_csv.DictReader(handle))
-    load(url, settings, rows, manifest, selected, validation=validation, rankings=rankings)
+    with (folder / "ranking-candidates.csv").open(encoding="utf8", newline="") as handle:
+        candidates = list(_csv.DictReader(handle))
+    load(url, settings, rows, manifest, selected, validation=validation, rankings=rankings,
+         candidates=candidates, history=history)
 
 
 if __name__ == "__main__":

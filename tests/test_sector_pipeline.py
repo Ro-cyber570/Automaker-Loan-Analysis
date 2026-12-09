@@ -601,6 +601,47 @@ class SectorTests(unittest.TestCase):
         self.assertEqual(rows[1]["free_cash_flow_usd_m"], data.Decimal("21000"))
         self.assertEqual(rows[0]["debt_basis"], "consolidated_current_debt")
 
+        facts = companyfacts["facts"]["us-gaap"]
+        first, second, amendment = "0000320193-25-000010", "0000320193-25-000020", "0000320193-25-000025"
+        recent = submissions["filings"]["recent"]
+        recent["form"].append("10-Q/A")
+        recent["accessionNumber"].append(amendment)
+        recent["filingDate"].append("2025-06-01")
+        recent["reportDate"].append("2025-03-29")
+        for tag, first_value, second_value in [
+            ("OperatingIncomeLoss", 8_000_000, 18_000_000),
+            ("InterestExpense", 1_000_000, 3_000_000),
+            ("DepreciationDepletionAndAmortization", 2_000_000, 5_000_000),
+        ]:
+            facts[tag] = {"units": {"USD": [
+                {"accn": first, "start": "2024-09-29", "end": "2024-12-28", "val": first_value},
+                {"accn": second, "start": "2024-09-29", "end": "2025-03-29", "val": second_value},
+            ]}}
+        facts["CashAndCashEquivalentsAtCarryingValue"]["units"]["USD"].append(
+            {"accn": amendment, "end": "2025-03-29", "val": 27_000_000_000}
+        )
+        rows, _ = ingest_company.build_company_rows(submissions, companyfacts, 2025, 2025)
+        self.assertEqual([row["accession"] for row in rows], [first, second, amendment])
+        self.assertEqual(rows[1]["ebit_usd_m"], data.Decimal("10"))
+        self.assertEqual(rows[1]["interest_expense_usd_m"], data.Decimal("2"))
+        self.assertEqual(rows[1]["da_usd_m"], data.Decimal("3"))
+        self.assertEqual(rows[2]["filing_form"], "10-Q/A")
+        self.assertEqual(rows[2]["cash_usd_m"], data.Decimal("27000"))
+        self.assertEqual(rows[2]["available_date"], "2025-06-01")
+        self.assertIsNone(rows[2]["ocf_quarter_usd_m"])
+
+    def test_sector_company_history_retains_out_of_rank_years(self):
+        selected_filing = filing(1, 2025, 4, 100)
+        history_filing = filing(1, 2024, 1, 80)
+        other_filing = filing(2, 2024, 1, 100)
+        records = [selected_filing, history_filing, other_filing]
+        selected = [{"cik": "0000000001", "ranking_year": 2025}]
+        targets = data.continuous_history_targets(records, selected, {"2834": "Pharmaceuticals"})
+        self.assertEqual([(r["cik"], r["ranking_year"]) for r in targets], [("0000000001", 2024)])
+        rows, _ = data.quarterly_rows(records, targets)
+        self.assertIsNone(rows[0]["revenue_rank"])
+        self.assertEqual(rows[0]["accession"], history_filing["adsh"])
+
     def test_chevron_alt_cash_tag_and_valero_investing_crosscheck(self):
         # Chevron lowercase 'CashandCashEquivalentsExcludingTimeDepositsatCarryingValue'
         cvx = filing(93410, 2021, 1, 100)
@@ -634,6 +675,20 @@ class SectorTests(unittest.TestCase):
         # Mismatch on investing total blocks recovery
         vlo["facts"][f"NetCashProvidedByUsedInInvestingActivities|{version}|1"] = ["-581000000"]
         self.assertIsNone(data.resolve_capex_ytd(vlo, 1)[0])
+
+    def test_paccar_partition_requires_two_reported_current_debt_amounts(self):
+        record = filing(75362, 2025, 4, 100)
+        version = "us-gaap/2021"
+        key = f"DebtCurrent|{version}|0"
+        consolidated = data.Decimal(record["facts"][key][0])
+        industrial = key + "|BusinessSegments=TruckPartsAndOther;"
+        captive = key + "|BusinessSegments=FinancialServices;"
+        record["scoped_facts"] = {captive: [str(consolidated)]}
+        self.assertEqual(data.resolve_current_debt(record)[3:5], (None, None))
+        record["scoped_facts"][industrial] = ["0"]
+        self.assertEqual(data.resolve_current_debt(record)[3:5], (data.Decimal(0), consolidated))
+        record["scoped_facts"][industrial] = ["1"]
+        self.assertEqual(data.resolve_current_debt(record)[3:5], (None, None))
 
     def test_ford_disposal_group_and_gm_million_rounding(self):
         ford = filing(37996, 2021, 1, 100)

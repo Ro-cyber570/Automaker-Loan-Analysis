@@ -1,13 +1,19 @@
 name: Load sector data to Neon
 run-name: ${{ inputs.request_id || 'Load sector data to Neon' }}
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/load-sectors-to-neon.yml'
+      - 'config/**'
+      - 'scripts/**'
+      - 'sql/**'
+      - 'tests/**'
   workflow_dispatch:
     inputs:
       industries:
         description: Comma-separated SEC SIC codes
         type: string
         required: true
-        default: '3711,2834,2911'
       start_year:
         description: First fiscal year
         type: string
@@ -36,12 +42,15 @@ on:
         default: ''
 permissions:
   contents: read
-  actions: write
 concurrency:
-  group: sector-neon-load
+  group: ${{ github.event_name == 'workflow_dispatch' && 'sector-neon-load' || github.run_id }}
   cancel-in-progress: false
 jobs:
   load:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -66,3 +75,53 @@ jobs:
           if [ "$PREVIEW" = 'true' ]; then args+=(--preview); fi
           if [ -n "$SOURCE_ID" ]; then args+=(--source-run-id "$SOURCE_ID"); fi
           python scripts/load_sector_data.py "${args[@]}"
+  check-migrations:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -v
+      - name: Set temporary branch expiration
+        if: github.event.pull_request.head.repo.full_name == github.repository && vars.NEON_CI_PROJECT_ID != ''
+        id: expiry
+        run: echo "expires_at=$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Create schema-only Neon branch
+        if: steps.expiry.outcome == 'success'
+        id: neon
+        uses: neondatabase/create-branch-action@v6
+        with:
+          project_id: ${{ vars.NEON_CI_PROJECT_ID }}
+          api_key: ${{ secrets.NEON_CI_API_KEY }}
+          branch_name: pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          branch_type: schema-only
+          expires_at: ${{ steps.expiry.outputs.expires_at }}
+      - name: Validate migrations and reporting on the temporary branch
+        if: steps.neon.outcome == 'success'
+        env:
+          NEON_TEST_DATABASE_URL: ${{ steps.neon.outputs.db_url }}
+        run: |
+          python -m pip install 'psycopg[binary]==3.2.13'
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import psycopg
+
+          sys.path.insert(0, 'scripts')
+          import load_sector_data
+
+          with psycopg.connect(os.environ['NEON_TEST_DATABASE_URL']) as conn:
+              with conn.cursor() as cur:
+                  for _ in range(2):
+                      load_sector_data.apply_migrations(cur)
+                      load_sector_data.create_reporting_views(cur)
+                  cur.execute(Path('tests/credit_metrics.sql').read_text(encoding='utf8'))
+              conn.rollback()
+          PY

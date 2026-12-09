@@ -1,4 +1,4 @@
-# Sector financial pipeline
+# Filing to Funding
 
 Run **Load sector data to Neon** as the entry point. It checks the requested dataset in Neon, reuses a matching successful extraction artifact when available, or triggers **Sector quarterly financials** and follows that specific run until completion.
 
@@ -33,6 +33,13 @@ FY2021 membership uses FY2021 revenue. FY2022 is ranked independently. These are
 `ranking-candidates.csv` records every discovered annual candidate and its eligibility. Unresolved and nonpositive annual revenues are excluded and counted in the summary. Inspect this coverage before describing the results as industry-wide. Coverage is limited to the eligible SEC 10-K filing population described here. Custom revenue tags can be resolved when their primary-statement total label is recognized. Other custom concepts require a mapping extension.
 
 ## Financial values and validation
+
+The current pipeline adds fixed US GAAP mappings for noncurrent debt, current assets and liabilities, EBIT, interest expense, and depreciation and amortization. The three flow metrics are de-cumulated from fiscal YTD facts. `public.v_company_credit_metrics` publishes trailing free cash flow, EBIT, EBITDA, interest coverage, and net debt/EBITDA when the required inputs span four consecutive fiscal quarters. Unsupported inputs remain NULL.
+
+Sector extraction includes `company-history.csv` for quarters in which a selected company filed but did not rank. The loader records historical annual revenue candidates for as-of rankings. Company ingestion archives original and amended filings. The as-of functions use filing and source-availability dates, and `public.v_company_restatement_deltas` tracks comparable changes larger than 1% against the original filing. Run a fresh sector load and re-ingest companies to populate versioned history for existing databases.
+
+Pull requests run Python checks. Same-repository pull requests also run SQL regression checks on an expiring schema-only branch when `NEON_CI_PROJECT_ID` and `NEON_CI_API_KEY` are configured for the CI Neon project.
+
 
 `sector-financials.csv` contains annual selection fields on every selected quarterly observation, including `revenue_rank`, `ranking_year`, `annual_revenue_usd_m`, and `revenue_source_accession`. Actual fiscal reporting dates are retained. Period ends follow each company's fiscal reporting calendar.
 

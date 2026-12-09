@@ -5,6 +5,7 @@ import path from "node:path";
 const DEFAULT_REPO = "Ro-cyber570/Automaker-Loan-Analysis";
 const BRANCH = "main";
 const HISTORY_FILE = path.join(process.cwd(), ".cache", "workflow-history.json");
+const RUN_DISCOVERY_WINDOW_MS = 2 * 60 * 1000;
 const TRACKED_WORKFLOW_PATHS = new Set([
   ".github/workflows/ingest-company-to-neon.yml",
   ".github/workflows/load-sectors-to-neon.yml",
@@ -28,6 +29,7 @@ export type WorkflowHistoryEntry = {
 
 // Server-side in-memory cooldown, fallback history, and status cache.
 const activeDispatches = new Map<string, { request_id: string; started_at: number }>();
+const checkingDispatch = new Set<string>();
 let memoryHistory: WorkflowHistoryEntry[] = [];
 let cachedActionsStatus: {
   fetchedAt: number;
@@ -152,41 +154,44 @@ export async function dispatchWorkflow(
     params: Record<string, string | number>;
   }
 ): Promise<{ request_id: string }> {
-  if (await hasActiveWorkflowRun(workflowFile)) {
-    const err = new Error("An ingestion workflow is already queued or running.");
-    (err as Error & { status?: number }).status = 429;
-    throw err;
-  }
-  const request_id = `${prefix} ${crypto.randomUUID()}`;
-  const res = await githubFetch(
-    `/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        ref: BRANCH,
-        inputs: { ...inputs, request_id },
-      }),
+  const busy = Object.assign(new Error("An ingestion workflow is already queued or running."), { status: 429 });
+  if (checkingDispatch.has(workflowFile)) throw busy;
+  checkingDispatch.add(workflowFile);
+  try {
+    if (await hasActiveWorkflowRun(workflowFile)) throw busy;
+    const request_id = `${prefix} ${crypto.randomUUID()}`;
+    const res = await githubFetch(
+      `/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ref: BRANCH,
+          inputs: { ...inputs, request_id },
+        }),
+      }
+    );
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`GitHub dispatch failed (${res.status}): ${text}`);
     }
-  );
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`GitHub dispatch failed (${res.status}): ${text}`);
+    activeDispatches.set(workflowFile, { request_id, started_at: Date.now() });
+    await saveLocalHistoryEntry({
+      request_id,
+      workflow: workflowFile,
+      kind: meta?.kind || (workflowFile.includes("company") ? "company" : "sector"),
+      label: meta?.label || request_id,
+      params: meta?.params || inputs,
+      dispatched_at: new Date().toISOString(),
+      status: "queued",
+      conclusion: null,
+      run_id: null,
+      html_url: null,
+      source: "dashboard",
+    });
+    return { request_id };
+  } finally {
+    checkingDispatch.delete(workflowFile);
   }
-  activeDispatches.set(workflowFile, { request_id, started_at: Date.now() });
-  await saveLocalHistoryEntry({
-    request_id,
-    workflow: workflowFile,
-    kind: meta?.kind || (workflowFile.includes("company") ? "company" : "sector"),
-    label: meta?.label || request_id,
-    params: meta?.params || inputs,
-    dispatched_at: new Date().toISOString(),
-    status: "queued",
-    conclusion: null,
-    run_id: null,
-    html_url: null,
-    source: "dashboard",
-  });
-  return { request_id };
 }
 
 type GithubRunItem = {
@@ -214,9 +219,10 @@ export async function findRunByRequestId(requestId: string) {
     (r) => r.display_title === requestId || r.name === requestId
   );
   if (!match) {
+    const entry = (await readLocalHistory()).find((r) => r.request_id === requestId);
     return {
       request_id: requestId,
-      status: "queued",
+      status: entry && Date.now() - Date.parse(entry.dispatched_at) < RUN_DISCOVERY_WINDOW_MS ? "queued" : "unconfirmed",
       conclusion: null,
       run_id: null,
       html_url: null,
@@ -245,6 +251,7 @@ export async function listWorkflowHistory(): Promise<{
 }> {
   const local = await readLocalHistory();
   let ghRuns: GithubRunItem[] = [];
+  let githubAvailable = false;
   const actionsStatusPromise = getGithubActionsServiceStatus();
   try {
     const res = await githubFetch(
@@ -252,6 +259,7 @@ export async function listWorkflowHistory(): Promise<{
     );
     if (res.ok) {
       const payload = (await res.json()) as { workflow_runs?: GithubRunItem[] };
+      githubAvailable = true;
       ghRuns = (payload.workflow_runs || []).filter(
         (r) => !r.path || TRACKED_WORKFLOW_PATHS.has(r.path)
       );
@@ -266,7 +274,9 @@ export async function listWorkflowHistory(): Promise<{
       (r) => r.display_title === entry.request_id || r.name === entry.request_id
     );
     if (!match) {
-      return entry;
+      if (entry.status === "completed") return entry;
+      if (githubAvailable && Date.now() - Date.parse(entry.dispatched_at) < RUN_DISCOVERY_WINDOW_MS) return entry;
+      return { ...entry, status: githubAvailable ? "unconfirmed" : "status_unavailable" };
     }
     matchedGhIds.add(match.id);
     if (match.status === "completed") {
@@ -308,7 +318,7 @@ export async function listWorkflowHistory(): Promise<{
   merged.sort((a, b) => b.dispatched_at.localeCompare(a.dispatched_at));
   const runs = merged.slice(0, 20);
   const activeRun =
-    runs.find((r) => r.status && r.status !== "completed") || null;
+    runs.find((r) => r.status && !["completed", "unconfirmed", "status_unavailable"].includes(r.status)) || null;
   const latestRun = runs[0] || null;
   const actionsStatus = await actionsStatusPromise;
   return { runs, activeRun, latestRun, actionsStatus };

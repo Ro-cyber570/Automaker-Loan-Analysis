@@ -213,6 +213,12 @@
       "AssetsCurrent",
       "AssetsNoncurrent"
     ],
+    "reported_partitions": {
+      "75362": {
+        "industrial_member": "BusinessSegments=TruckPartsAndOther;",
+        "captive_member": "BusinessSegments=FinancialServices;"
+      }
+    },
     "partitions": {
       "37996": {
         "segment_pairs": [

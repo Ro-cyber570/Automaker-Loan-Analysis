@@ -22,10 +22,10 @@ export async function GET(
   }
   try {
     const items = await readAuditByAccession(connection, accession);
-    return Response.json({ source: "neon", accession, items }, { headers });
+    return Response.json({ source: "live", accession, items }, { headers });
   } catch {
     return Response.json(
-      { error: "Unable to read public.sector_audit_queue." },
+      { error: "Filing evidence is currently unavailable." },
       { status: 503, headers }
     );
   }

@@ -26,6 +26,12 @@ export type Row = {
   ocf_quarter_usd_m: number | null;
   capex_quarter_usd_m: number | null;
   free_cash_flow_usd_m: number | null;
+  long_term_debt_usd_m: number | null;
+  current_assets_usd_m: number | null;
+  current_liabilities_usd_m: number | null;
+  ebit_usd_m: number | null;
+  interest_expense_usd_m: number | null;
+  da_usd_m: number | null;
   cash_source_tag: string;
   debt_source_tags: string;
   ocf_source_tag: string;
@@ -86,7 +92,7 @@ export type AuditItem = {
 };
 
 export type Dataset = {
-  source: "snapshot" | "neon";
+  source: "snapshot" | "live";
   captured_at: string | null;
   rows: Row[];
   loads?: DatasetLoad[];
@@ -161,6 +167,12 @@ const numeric = [
   "ocf_quarter_usd_m",
   "capex_quarter_usd_m",
   "free_cash_flow_usd_m",
+  "long_term_debt_usd_m",
+  "current_assets_usd_m",
+  "current_liabilities_usd_m",
+  "ebit_usd_m",
+  "interest_expense_usd_m",
+  "da_usd_m",
 ];
 
 function computeFilingLagDays(filingDate: unknown, periodEnd: unknown): number | null {
@@ -178,7 +190,12 @@ export function normalizeRows(input: Record<string, unknown>[]): Row[] {
       r.ranking_year = r.fiscal_year;
     }
     for (const key of numeric) {
-      r[key] = raw[key] === "" || raw[key] == null ? null : Number(raw[key]);
+      const value = raw[key];
+      if (value != null && typeof value !== "number" &&
+          (typeof value !== "string" || (value !== "" && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)))) {
+        throw Error("Invalid financial value");
+      }
+      r[key] = value === "" || value == null ? null : Number(value);
       if (r[key] !== null && !Number.isFinite(r[key]))
         throw Error("Invalid financial value");
     }
@@ -196,6 +213,8 @@ export function normalizeRows(input: Record<string, unknown>[]): Row[] {
         throw Error("Incomplete financial record");
     if (!/^\d{10}$/.test(String(r.cik)))
       throw Error("Invalid company identifier");
+    if (!Number.isInteger(r.fiscal_year) || ![1, 2, 3, 4].includes(Number(r.fiscal_quarter)))
+      throw Error("Invalid fiscal period");
     for (const key of ["filing_url", "revenue_source_url", "capex_source_url"] as const) {
       if (
         (key === "revenue_source_url" || key === "capex_source_url") &&
@@ -348,23 +367,6 @@ export function dashboardMetricValue(row: Row, metric: DashboardMetric, stripCap
     return liquidity.coverage;
   }
   return row[metric];
-}
-
-export function topDashboardCompanies(latest: Row[], metric: DashboardMetric, stripCaptive: boolean) {
-  const groups = new Map<string, { row: Row; value: number; basis: string }[]>();
-  for (const row of latest) {
-    const value = dashboardMetricValue(row, metric, stripCaptive);
-    const basis = dashboardMetricBasis(row, metric, stripCaptive);
-    if (!basis || value == null || !Number.isFinite(value)) continue;
-    if (stripCaptive && (metric === "cash_usd_m" || metric === "current_debt_usd_m" || metric === "cash_to_current_debt") &&
-        !effectiveLiquidity(row, stripCaptive).stripped) continue;
-    if (!groups.has(basis)) groups.set(basis, []);
-    groups.get(basis)!.push({ row, value, basis });
-  }
-  const largestGroup = [...groups.values()].sort((a, b) => b.length - a.length || a[0].basis.localeCompare(b[0].basis))[0];
-  return (largestGroup ?? [])
-    .sort((a, b) => b.value - a.value || a.row.company.localeCompare(b.row.company) || a.row.cik.localeCompare(b.row.cik))
-    .slice(0, 8);
 }
 
 export function largestMetricBasis(rows: Row[], metric: DashboardMetric) {
@@ -549,7 +551,7 @@ export function buildReviewMemoMarkdown(
       ? "Unavailable"
       : `${x.pct >= 0 ? "+" : ""}${x.pct.toFixed(1)}%`;
   const lines = [
-    `# CreditScope Analyst Review Record — ${r.company}`,
+    `# Filing to Funding Analyst Review Record — ${r.company}`,
     ``,
     `- **CIK:** \`${r.cik}\` | **SIC:** \`${r.sic}\` (${industryName(r.sic, r.industry)})`,
     `- **Period:** FY ${r.fiscal_year} Q${r.fiscal_quarter} (Period End: \`${r.period_end}\`)`,
@@ -664,7 +666,7 @@ export function buildDashboardReportHtml(params: {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>CreditScope Financial Monitor Report (FY ${start}–${end})</title>
+  <title>Filing to Funding Financial Monitor Report (FY ${start}–${end})</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #19352e; background: #f5f7f6; margin: 0; padding: 28px; }
     .wrap { max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #dce5df; border-radius: 10px; padding: 28px; }
@@ -691,7 +693,7 @@ export function buildDashboardReportHtml(params: {
   <div class="wrap">
     <div class="top">
       <div>
-        <h1>CreditScope Financial Monitor Report</h1>
+        <h1>Filing to Funding Financial Monitor Report</h1>
         <div class="meta">FY ${start}–${end} · ${latest.length} companies · ${rows.length} company-quarters · Source: ${escapeHtml(
           source
         )}${stripCaptive ? " · Industrial-only liquidity active" : ""} · Generated ${new Date().toISOString().slice(0, 10)}</div>

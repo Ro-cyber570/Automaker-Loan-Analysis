@@ -1,5 +1,3 @@
-import snapshot from "../../../lib/sec-snapshot.json" with { type: "json" };
-
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
@@ -40,9 +38,9 @@ function formatSectorTitle(raw: string): string {
     .join("");
 }
 
-async function loadSecSectors(): Promise<{ items: SectorEntry[]; source: "sec" | "snapshot" }> {
+async function loadSecSectors(): Promise<SectorEntry[]> {
   if (cachedSectors && Date.now() - cachedSectors.fetchedAt < 24 * 60 * 60 * 1000) {
-    return { items: cachedSectors.items, source: "sec" };
+    return cachedSectors.items;
   }
   const agent = process.env.SEC_USER_AGENT?.trim();
   if (agent && agent.includes("@")) {
@@ -52,6 +50,7 @@ async function loadSecSectors(): Promise<{ items: SectorEntry[]; source: "sec" |
         {
           headers: { "User-Agent": agent, Accept: "text/html" },
           cache: "no-store",
+          signal: AbortSignal.timeout(8000),
         }
       );
       if (res.ok) {
@@ -83,34 +82,27 @@ async function loadSecSectors(): Promise<{ items: SectorEntry[]; source: "sec" |
         if (items.length > 0) {
           items.sort((a, b) => a.title.localeCompare(b.title));
           cachedSectors = { fetchedAt: Date.now(), items };
-          return { items, source: "sec" };
+          return items;
         }
       }
     } catch {
-      // Fall back to snapshot sectors when offline or rate-limited
+      // A previously fetched SEC directory can still be searched during an outage.
     }
   }
-  const seen = new Map<string, SectorEntry>();
-  for (const row of snapshot.rows as Array<{ sic: string; industry: string }>) {
-    const sic = String(row.sic || "").padStart(4, "0");
-    if (sic && !seen.has(sic)) {
-      seen.set(sic, {
-        sic,
-        office: "SEC Reporting Industry",
-        title: formatSectorTitle(String(row.industry || `Sector ${sic}`)),
-      });
-    }
-  }
-  return { items: [...seen.values()].sort((a, b) => a.title.localeCompare(b.title)), source: "snapshot" };
+  return cachedSectors?.items ?? [];
 }
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
-  const { items, source } = await loadSecSectors();
+  const items = await loadSecSectors();
+  if (!items.length) {
+    return Response.json({ error: "The live SEC industry directory is unavailable. Check SEC_USER_AGENT and outbound SEC access on the server." },
+      { status: 503, headers });
+  }
 
   if (!q) {
-    return Response.json({ items, source }, { headers });
+    return Response.json({ items, source: "sec" }, { headers });
   }
 
   const scored: Array<{ score: number; item: SectorEntry }> = [];
@@ -127,7 +119,7 @@ export async function GET(request: Request) {
   }
   scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));
   return Response.json(
-    { items: scored.slice(0, 30).map((s) => s.item), source },
+    { items: scored.slice(0, 30).map((s) => s.item), source: "sec" },
     { headers }
   );
 }

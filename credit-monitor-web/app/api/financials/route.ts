@@ -1,14 +1,31 @@
 import snapshot from "../../../lib/sec-snapshot.json" with { type: "json" };
 import { normalizeRows } from "../../../lib/financials.ts";
-import { readDatasetLoads, readReportingView } from "../../../lib/reporting.server.mjs";
+import { readDatasetLoads, readPointInTime, readReportingView } from "../../../lib/reporting.server.mjs";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const headers = { "Cache-Control": "private, no-store" };
 
-export async function GET() {
+export async function GET(request: Request) {
   const connection = process.env.NEON_DATABASE_URL;
+  const cutoff = new URL(request.url).searchParams.get("as_of");
+  if (cutoff !== null) {
+    const parsed = new Date(cutoff);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoff) || !Number.isFinite(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== cutoff || cutoff < "2009-01-01") {
+      return Response.json({ error: "Provide an as-of date on or after 2009-01-01." }, { status: 400, headers });
+    }
+    if (!connection) {
+      return Response.json({ error: "Historical filing data is currently unavailable." }, { status: 503, headers });
+    }
+    try {
+      const rows = normalizeRows(await readPointInTime(connection, cutoff));
+      return Response.json({ source: "live", as_of: cutoff, rows }, { headers });
+    } catch {
+      return Response.json({ error: "Historical filing data is currently unavailable." }, { status: 503, headers });
+    }
+  }
   if (!connection) {
     if (process.env.SEC_SNAPSHOT_PREVIEW === "1") {
       return Response.json(
@@ -23,8 +40,7 @@ export async function GET() {
     }
     return Response.json(
       {
-        error:
-          "Set NEON_DATABASE_URL in the server environment and restart the dashboard.",
+        error: "Financial data is currently unavailable. Try again shortly.",
       },
       { status: 503, headers }
     );
@@ -41,14 +57,13 @@ export async function GET() {
       .sort()
       .at(-1);
     return Response.json(
-      { source: "neon", captured_at: latestLoad || null, rows, loads },
+      { source: "live", captured_at: latestLoad || null, rows, loads },
       { headers }
     );
   } catch {
     return Response.json(
       {
-        error:
-          "Unable to read public.v_sector_financials. Check the server connection and the reporting role's SELECT permission.",
+        error: "Financial data is currently unavailable. Try again shortly.",
       },
       { status: 503, headers }
     );

@@ -19,7 +19,7 @@ def _extract_filings_from_block(block):
     report_dates = block.get("reportDate", [])
     filings = []
     for form, accn, filed, report in zip(forms, accessions, filing_dates, report_dates):
-        if form in ("10-K", "10-Q") and accn and filed and report:
+        if form in ("10-K", "10-Q", "10-K/A", "10-Q/A") and accn and filed and report:
             filings.append(
                 {
                     "form": form,
@@ -286,18 +286,44 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
 
 def build_company_rows(submissions, companyfacts, start_year, end_year, agent=None):
     """Build validated quarterly rows and audit queue entries from SEC JSON payloads."""
+    filings = _extract_recent_filings(submissions)
+    originals, amendments = [], []
+    for filing in filings:
+        (amendments if filing["form"].endswith("/A") else originals).append(filing)
+    rows, audit_items = _build_company_rows(submissions, companyfacts, start_year, end_year, agent, originals)
+    original_periods = {row["period_end"]: row for row in rows}
+    for amendment in amendments:
+        original = original_periods.get(amendment["period_end"])
+        if original is None or amendment["filing_date"] < original["filing_date"]:
+            continue
+        context = [
+            filing for filing in originals
+            if filing["period_end"] < amendment["period_end"] and filing["filing_date"] <= amendment["filing_date"]
+        ]
+        amended_rows, amended_audit = _build_company_rows(
+            submissions, companyfacts, original["fiscal_year"], original["fiscal_year"],
+            None, [*context, dict(amendment, fiscal_year=original["fiscal_year"],
+                                  fiscal_quarter=original["fiscal_quarter"])],
+        )
+        rows.extend(row for row in amended_rows if row["accession"] == amendment["accession"])
+        audit_items.extend(item for item in amended_audit if item["accession"] == amendment["accession"])
+    return rows, audit_items
+
+
+def _build_company_rows(submissions, companyfacts, start_year, end_year, agent, filings):
     cik = str(int(submissions["cik"])).zfill(10)
     company = submissions.get("name") or companyfacts.get("entityName") or f"CIK {cik}"
-    sic = str(submissions.get("sic") or "").zfill(4) or "0000"
+    sic = str(submissions.get("sic") or "").zfill(4)
     industry = submissions.get("sicDescription") or "UNCLASSIFIED"
     concepts = companyfacts.get("facts", {}).get("us-gaap", {})
-
-    filings = _extract_recent_filings(submissions)
     # Deduplicate by (fiscal_year, fiscal_quarter), preferring earliest original filing
     by_quarter = {}
     for f in sorted(filings, key=lambda x: (x["filing_date"], x["accession"])):
         period_end = f["period_end"]
-        fy, q = _resolve_fiscal_period(companyfacts, f["accession"], period_end, f["form"])
+        if f["form"].endswith("/A"):
+            fy, q = f["fiscal_year"], f["fiscal_quarter"]
+        else:
+            fy, q = _resolve_fiscal_period(companyfacts, f["accession"], period_end, f["form"])
         if q is None or fy is None:
             continue
         if not start_year <= fy <= end_year:
@@ -312,12 +338,16 @@ def build_company_rows(submissions, companyfacts, start_year, end_year, agent=No
 
     years = sorted({fy for fy, _ in by_quarter})
     for fy in years:
+        prior_solvency = {}
+        prior_capex_date = None
         prior_ocf, prior_capex = Decimal(0), Decimal(0)
         prior_ocf_tag, prior_ocf_basis = None, None
         prior_capex_tag, prior_capex_basis = None, None
         for q in range(1, 5):
             item = by_quarter.get((fy, q))
             if item is None:
+                prior_solvency.clear()
+                prior_capex_date = None
                 prior_ocf, prior_capex = None, None
                 prior_ocf_tag, prior_ocf_basis = None, None
                 prior_capex_tag, prior_capex_basis = None, None
@@ -348,7 +378,7 @@ def build_company_rows(submissions, companyfacts, start_year, end_year, agent=No
                     capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
                     capex_src_accn, capex_src_date, capex_src_url = accn, item["filing_date"], filing_url
                     break
-            if capex is None and ytd_start:
+            if capex is None and ytd_start and not item["form"].endswith("/A"):
                 for entry in data.CAPEX_ENTRIES:
                     val, comp_accn, comp_date, comp_url = _comparative_ytd_fact(
                         concepts, entry["tag"], ytd_start, period_end, cik
@@ -361,6 +391,19 @@ def build_company_rows(submissions, companyfacts, start_year, end_year, agent=No
             debt, debt_tags, debt_basis, debt_issue = _resolve_debt_companyfacts(
                 concepts, accn, period_end
             )
+            solvency = {}
+            for metric, tag in data.SOLVENCY_BALANCES.items():
+                value = _instant_fact(concepts, tag, accn, period_end)
+                solvency[f"{metric}_usd_m"] = million(value if value is None or value >= 0 else None)
+            for metric, (tag, _) in data.SOLVENCY_FLOWS.items():
+                value, start = _ytd_fact_with_start(concepts, tag, accn, period_end, q)
+                prior, prior_start = prior_solvency.get(metric, (None, None))
+                prior_solvency[metric] = (value, start)
+                if q == 1:
+                    prior, prior_start = Decimal(0), start
+                solvency[f"{metric}_usd_m"] = million(
+                    None if value is None or prior is None or start != prior_start else value - prior
+                )
             if debt_issue:
                 review.append(debt_issue)
             for name, val in [
@@ -386,6 +429,8 @@ def build_company_rows(submissions, companyfacts, start_year, end_year, agent=No
             if (ocf is not None and prior_ocf is None) or (capex is not None and prior_capex is None):
                 review.append("prior YTD input unavailable")
             prior_ocf, prior_capex = ocf, capex
+            available_date = max(filter(None, (item["filing_date"], capex_src_date, prior_capex_date if capex_q is not None else None)))
+            prior_capex_date = capex_src_date
 
             verified = [
                 f
@@ -407,6 +452,8 @@ def build_company_rows(submissions, companyfacts, start_year, end_year, agent=No
                 "period_end": period_end,
                 "accession": accn,
                 "filing_date": item["filing_date"],
+                "filing_form": item["form"],
+                "available_date": available_date,
                 "filing_url": filing_url,
                 "cash_usd_m": million(cash),
                 "current_debt_usd_m": million(debt),
@@ -437,7 +484,7 @@ def build_company_rows(submissions, companyfacts, start_year, end_year, agent=No
                 "data_status": "review" if review else "complete",
                 "review": "; ".join(review),
             }
-            rows.append(row)
+            rows.append(row | solvency)
             for field, val in [
                 ("cash_usd_m", cash),
                 ("current_debt_usd_m", debt),
@@ -555,8 +602,10 @@ def main():
         )
         return
     load_company(url, cik, rows, audit_items, args.run_id)
+    amendments = sum(row["filing_form"].endswith("/A") for row in rows)
     data.note(
-        f"Ingested {len(rows)} quarterly observations for CIK {cik} ({company_name}) into public.company_quarterly_facts."
+        f"Ingested {len(rows) - amendments} quarterly observations and archived {amendments} "
+        f"amendments for CIK {cik} ({company_name})."
     )
 
 

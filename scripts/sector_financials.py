@@ -73,7 +73,18 @@ SEGMENT_MONEY = (
     "industrial_current_debt_usd_m",
     "captive_finance_current_debt_usd_m",
 )
-ALL_MONEY = MONEY + SEGMENT_MONEY
+SOLVENCY_BALANCES = {
+    "long_term_debt": "LongTermDebtNoncurrent",
+    "current_assets": "AssetsCurrent",
+    "current_liabilities": "LiabilitiesCurrent",
+}
+SOLVENCY_FLOWS = {
+    "ebit": ("OperatingIncomeLoss", "IS"),
+    "interest_expense": ("InterestExpense", "IS"),
+    "da": ("DepreciationDepletionAndAmortization", "CF"),
+}
+SOLVENCY_MONEY = tuple(f"{metric}_usd_m" for metric in (*SOLVENCY_BALANCES, *SOLVENCY_FLOWS))
+ALL_MONEY = MONEY + SEGMENT_MONEY + SOLVENCY_MONEY
 FIELDS = (
     "sic",
     "industry",
@@ -115,7 +126,7 @@ FIELDS = (
     "data_status",
     "review",
     "industrial_cash_source",
-)
+) + SOLVENCY_MONEY
 
 
 def config(first, last, industries, top_n):
@@ -126,7 +137,7 @@ def config(first, last, industries, top_n):
         raise ValueError("Choose fiscal years from 2009 through the current year.")
     if not 1 <= top_n <= 50:
         raise ValueError("top_n must be between 1 and 50.")
-    return dict(start_year=first, end_year=last, sic_codes=sics, top_n=top_n, version=VERSION)
+    return dict(start_year=first, end_year=last, sic_codes=sics, top_n=top_n, version=VERSION, artifact_schema=2)
 
 
 def signature(settings):
@@ -644,6 +655,29 @@ def resolve_current_debt(record):
             totals.setdefault(Decimal(raw), set()).add(line["tag"])
     if len(totals) == 1:
         value, tags = next(iter(totals.items()))
+        rule = _DEBT_RULES.get("reported_partitions", {}).get(record["cik"].lstrip("0"))
+        if rule:
+            industrial, captive = rule["industrial_member"], rule["captive_member"]
+            members = (industrial, captive)
+            splits = set()
+            for version in {
+                line["version"] for line in record["lines"]
+                if line["stmt"] == "BS" and line["tag"] == "DebtCurrent" and line["version"].startswith("us-gaap/")
+            }:
+                scoped = record.get("scoped_facts", {})
+                values = [
+                    {Decimal(raw) for raw in scoped.get(f"DebtCurrent|{version}|0|{member}", [])}
+                    for member in members
+                ]
+                if all(len(items) == 1 for items in values):
+                    split = tuple(next(iter(items)) for items in values)
+                    if all(amount.is_finite() and amount >= 0 for amount in split):
+                        splits.add(split)
+            if len(splits) == 1:
+                industrial_debt, captive_debt = next(iter(splits))
+                if industrial_debt + captive_debt == value:
+                    evidence = "+".join(f"DebtCurrent[{member}]" for member in members)
+                    return value, evidence, "segment_partition_debt", industrial_debt, captive_debt, ""
         return value, sorted(tags)[0], "consolidated_current_debt", None, None, ""
     if totals:
         return None, "", "", None, None, "conflicting consolidated current debt totals"
@@ -745,6 +779,7 @@ def quarterly_rows(records, rankings, agent=None):
     rows, errors = [], []
     supplemental_cash = {}
     for selected in rankings:
+        prior_solvency = {}
         prior_ocf, prior_capex = Decimal(0), Decimal(0)
         prior_ocf_tag, prior_ocf_basis = None, None
         prior_capex_tag, prior_capex_basis = None, None
@@ -753,6 +788,7 @@ def quarterly_rows(records, rankings, agent=None):
             key = selected["cik"], selected["ranking_year"], quarter
             record = filings.get(key)
             if record is None:
+                prior_solvency.clear()
                 errors.append(
                     dict(check="missing_quarter", cik=key[0], year=key[1], quarter=quarter)
                 )
@@ -810,6 +846,17 @@ def quarterly_rows(records, rankings, agent=None):
             prior_end = record["period"]
             prior_ocf, prior_capex = ocf, capex
             million = lambda value: None if value is None else value / Decimal(1_000_000)
+            solvency = {}
+            for metric, tag in SOLVENCY_BALANCES.items():
+                value, _ = choose(record, (tag,), 0, "BS")
+                solvency[f"{metric}_usd_m"] = million(value if value is None or value >= 0 else None)
+            for metric, (tag, statement) in SOLVENCY_FLOWS.items():
+                value, _ = choose(record, (tag,), quarter, statement)
+                prior = Decimal(0) if quarter == 1 else prior_solvency.get(metric)
+                prior_solvency[metric] = value
+                solvency[f"{metric}_usd_m"] = million(
+                    None if value is None or prior is None else value - prior
+                )
             row = {
                 k: selected[k]
                 for k in (
@@ -859,8 +906,26 @@ def quarterly_rows(records, rankings, agent=None):
                 data_status="review" if review else "complete",
                 review="; ".join(review),
             )
-            rows.append(row)
+            rows.append(row | solvency)
     return rows, errors
+
+
+def continuous_history_targets(records, rankings, industries):
+    """Create extraction targets for filed years outside each member's ranked years."""
+    selected = {(r["cik"], r["ranking_year"]) for r in rankings}
+    members = {cik for cik, _ in selected}
+    targets = {}
+    for record in sorted(records, key=lambda r: (r["filed"], r["adsh"])):
+        cik, year = record["cik"].zfill(10), int(record["fy"])
+        if cik not in members or (cik, year) in selected or (cik, year) in targets:
+            continue
+        sic = record["sic"].zfill(4)
+        targets[cik, year] = dict(
+            sic=sic, industry=industries[sic], ranking_year=year, company=record["name"], cik=cik,
+            revenue_rank=None, annual_revenue_usd_m=None, revenue_tag="",
+            revenue_source_accession="", revenue_filing_date="", revenue_source_url="",
+        )
+    return list(targets.values())
 
 
 def crosscheck_api(rows, agent, cache):
@@ -1134,7 +1199,9 @@ def extract(settings, agent, cache, out):
             sources.append(url)
     rankings, candidates = select_rankings(records, settings, industries)
     rows, errors = quarterly_rows(records, rankings, agent)
-    errors.extend(crosscheck_api(rows, agent, cache))
+    history, history_errors = quarterly_rows(records, continuous_history_targets(records, rankings, industries), agent)
+    errors.extend(error for error in history_errors if error["check"] != "missing_quarter")
+    errors.extend(crosscheck_api(rows + history, agent, cache))
     if len(rows) != len(rankings) * 4:
         errors.append(
             {"check": "expected_grid", "expected": len(rankings) * 4, "actual": len(rows)}
@@ -1143,6 +1210,7 @@ def extract(settings, agent, cache, out):
     if len(set(keys)) != len(keys):
         errors.append({"check": "duplicate_company_quarter"})
     write_csv(out / "sector-financials.csv", rows, FIELDS)
+    write_csv(out / "company-history.csv", history, FIELDS)
     write_csv(out / "annual-rankings.csv", rankings)
     write_csv(out / "ranking-candidates.csv", candidates)
     report = {
@@ -1151,7 +1219,8 @@ def extract(settings, agent, cache, out):
         "row_count": len(rows),
         "expected_rows": len(rankings) * 4,
         "metric_coverage": metric_coverage(rows),
-        "recovery_queue": recovery_queue(rows, records),
+        "recovery_queue": recovery_queue(rows + history, records),
+        "continuous_history_rows": len(history),
         "review_rows": sum(r["data_status"] == "review" for r in rows),
         "excluded_revenue_candidates": sum(r["eligibility"] != "eligible" for r in candidates),
     }
@@ -1163,6 +1232,7 @@ def extract(settings, agent, cache, out):
         "created_at": datetime.now(timezone.utc).isoformat(),
         "files": files,
         "rows": len(rows),
+        "continuous_history_rows": len(history),
         "annual_selections": len(rankings),
         "validation_errors": len(errors),
         "population": "Historical 10-K filers with a resolved positive consolidated annual revenue in USD; 10-Q/FY quarterly history.",
@@ -1186,7 +1256,7 @@ def load_csv_bundle(folder, settings):
     if manifest["signature"] != signature(settings) or manifest["config"] != settings:
         raise ValueError("Artifact configuration does not match the requested industries/years.")
     required = {"sector-financials.csv", "annual-rankings.csv", "ranking-candidates.csv"}
-    if set(manifest["files"]) != required or manifest["validation_errors"]:
+    if set(manifest["files"]) not in (required, required | {"company-history.csv"}) or manifest["validation_errors"]:
         raise ValueError("Artifact is incomplete or has blocking validation errors.")
     for name, digest in manifest["files"].items():
         if hashlib.sha256((folder / name).read_bytes()).hexdigest() != digest:
@@ -1340,6 +1410,44 @@ def load_csv_bundle(folder, settings):
             if [int(r["revenue_rank"]) for r in selected] != list(range(1, len(selected) + 1)):
                 raise ValueError("Nonsequential ranks.")
     return rows, manifest
+
+
+def load_continuous_history(folder, manifest, selected_rows):
+    """Read the checksummed non-member quarters without assigning annual ranks."""
+    if "company-history.csv" not in manifest["files"]:
+        return []
+    with (folder / "company-history.csv").open(encoding="utf8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or []) != FIELDS:
+            raise ValueError("Unexpected continuous history CSV schema.")
+        rows = list(reader)
+    if len(rows) != manifest["continuous_history_rows"]:
+        raise ValueError("Unexpected continuous history row count.")
+    members = {r["cik"] for r in selected_rows}
+    selected = {(r["cik"], r["fiscal_year"]) for r in selected_rows}
+    seen = set()
+    settings = manifest["config"]
+    for row in rows:
+        year, quarter = int(row["fiscal_year"]), int(row["fiscal_quarter"])
+        cik = row["cik"]
+        key = cik, year, quarter
+        if (
+            cik not in members or (cik, year) in selected or key in seen
+            or not settings["start_year"] <= year <= settings["end_year"]
+            or not 1 <= quarter <= 4 or row["sic"] not in settings["sic_codes"]
+            or row["revenue_rank"] or row["annual_revenue_usd_m"]
+            or not re.fullmatch(r"\d{10}-\d{2}-\d{6}", row["accession"])
+            or date.fromisoformat(row["filing_date"]) < date.fromisoformat(row["period_end"])
+            or row["filing_url"] != filing_url({"cik": cik, "adsh": row["accession"]})
+        ):
+            raise ValueError("Invalid continuous company history observation.")
+        seen.add(key)
+        row.update(fiscal_year=year, fiscal_quarter=quarter)
+        for field in ALL_MONEY + ("cash_to_current_debt",):
+            row[field] = Decimal(row[field]) if row[field] else None
+            if row[field] is not None and not row[field].is_finite():
+                raise ValueError("Nonfinite value in continuous company history.")
+    return rows
 
 
 def row_digest(rows):

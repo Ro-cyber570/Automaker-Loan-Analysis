@@ -66,6 +66,45 @@ export async function readReportingView(connectionString) {
   }
 }
 
+export async function readPointInTime(connectionString, cutoff) {
+  const pool = getPool(connectionString);
+  const { rows } = await pool.query(
+    `SELECT to_jsonb(q) || jsonb_build_object(
+       'ranking_year', q.fiscal_year, 'revenue_rank', m.revenue_rank,
+       'annual_revenue_usd_m', m.annual_revenue_usd_m, 'revenue_source_url', m.revenue_source_url,
+       'is_selected', m.revenue_rank IS NOT NULL
+     ) AS observation
+     FROM public.company_facts_as_of($1::date) AS q
+     LEFT JOIN public.sector_members_as_of($1::date) AS m
+       ON m.sic = q.sic AND m.ranking_year = q.fiscal_year AND m.cik = q.cik
+     ORDER BY q.cik, q.fiscal_year, q.fiscal_quarter`,
+    [cutoff],
+  );
+  return rows.map(({ observation }) => observation);
+}
+
+export async function readIngestionCoverage(connectionString, selection, first, last) {
+  const pool = getPool(connectionString);
+  if ("cik" in selection) {
+    const params = [selection.cik, first, last];
+    try {
+      const { rows } = await pool.query(`SELECT fiscal_year, fiscal_quarter
+        FROM public.v_watchlist_financials WHERE cik = $1 AND fiscal_year BETWEEN $2 AND $3`, params);
+      return rows;
+    } catch (error) {
+      if (error?.code !== "42P01") throw error;
+      const { rows } = await pool.query(`SELECT fiscal_year, fiscal_quarter
+        FROM public.v_sector_financials WHERE cik = $1 AND fiscal_year BETWEEN $2 AND $3`, params);
+      return rows;
+    }
+  }
+  const { rows } = await pool.query(`SELECT sic, fiscal_year, fiscal_quarter, revenue_rank
+    FROM public.v_sector_financials
+    WHERE sic = ANY($1::text[]) AND fiscal_year BETWEEN $2 AND $3 AND revenue_rank BETWEEN 1 AND $4`,
+  [selection.sics, first, last, selection.topN]);
+  return rows;
+}
+
 export async function readAuditByAccession(connectionString, accession) {
   const pool = getPool(connectionString);
   try {

@@ -156,3 +156,40 @@ CREATE TABLE IF NOT EXISTS public.sector_annual_membership (
   loaded_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (sic, ranking_year, cik)
 );
+
+ALTER TABLE IF EXISTS public.sector_financials
+  ADD COLUMN IF NOT EXISTS long_term_debt_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS current_assets_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS current_liabilities_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS ebit_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS interest_expense_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS da_usd_m numeric;
+
+ALTER TABLE IF EXISTS public.company_quarterly_facts
+  ADD COLUMN IF NOT EXISTS long_term_debt_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS current_assets_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS current_liabilities_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS ebit_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS interest_expense_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS da_usd_m numeric;
+
+ALTER TABLE IF EXISTS public.company_filing_versions
+  ADD COLUMN IF NOT EXISTS long_term_debt_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS current_assets_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS current_liabilities_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS ebit_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS interest_expense_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS da_usd_m numeric,
+  ADD COLUMN IF NOT EXISTS filing_form text,
+  ADD COLUMN IF NOT EXISTS available_date date;
+
+CREATE TABLE IF NOT EXISTS public.sector_revenue_filing_facts (
+  sic text NOT NULL,
+  ranking_year integer NOT NULL,
+  cik text NOT NULL,
+  revenue_source_accession text NOT NULL,
+  revenue_filing_date date NOT NULL,
+  annual_revenue_usd_m numeric NOT NULL CHECK (annual_revenue_usd_m > 0),
+  revenue_source_url text NOT NULL,
+  PRIMARY KEY (sic, ranking_year, cik, revenue_source_accession)
+);

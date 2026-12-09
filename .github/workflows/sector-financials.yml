@@ -4,10 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       industries:
-        description: Comma-separated SEC SIC codes (3711 motor vehicles, 2834 pharmaceuticals, 2911 petroleum refining)
+        description: Comma-separated SEC SIC codes
         type: string
         required: true
-        default: '3711,2834,2911'
       start_year:
         description: First fiscal year
         type: string
