@@ -214,6 +214,7 @@ async function getFailureReason(run: GithubRunItem): Promise<string | undefined>
   if (run.status !== "completed") return;
   if (run.conclusion === "cancelled") return "The workflow was cancelled before it finished.";
   if (run.conclusion === "timed_out") return "The workflow exceeded its time limit.";
+  if (run.conclusion === "startup_failure") return "The workflow could not start."
   if (run.conclusion !== "failure") return;
 
   const attempt = run.run_attempt ?? 1;
