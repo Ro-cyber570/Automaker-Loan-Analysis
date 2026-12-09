@@ -1185,14 +1185,6 @@ export default function Home() {
               <h1>{titles[view]}</h1>
               <p>{subtitles[view]}</p>
             </div>
-            <button
-              className="button button-white export-button"
-              onClick={exportData}
-              disabled={!rows.length}
-            >
-              <ArrowDownToLine size={17} />
-              Export data
-            </button>
           </div>
           {coverage.first && datasetEnd && (
             <p className="muted-note">
@@ -1443,6 +1435,10 @@ export default function Home() {
               Save selection
             </button>
           </section>
+          <p className="year-coverage-note" aria-live="polite">
+            {years.length} fiscal year{years.length === 1 ? "" : "s"} loaded
+            {years.length > 0 && ` (${years[0]}–${years.at(-1)})`}. To add more years, rerun the GitHub Action with the desired range.
+          </p>
           <div className="context-line">
             <span>
               <span className="context-dot" />
@@ -1594,6 +1590,16 @@ export default function Home() {
                             : `${chartCompanies.length} companies plotted in this scope`}</p>
                         </div>
                         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="icon-button"
+                            onClick={exportData}
+                            disabled={!rows.length}
+                            title="Export filtered data as CSV"
+                            aria-label="Export filtered data as CSV"
+                          >
+                            <ArrowDownToLine size={17} />
+                          </button>
                           {companyScope === "peers" && (
                             <button className="toggle-pill" type="button" aria-pressed={showAllPeers}
                               onClick={() => { setShowAllPeers(!showAllPeers); setFocusedSeries(null); setYZoom(1); setYPanRatio(0); }}>
