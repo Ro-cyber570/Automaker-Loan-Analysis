@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { companies, money, normalizeRows, shortName, type Row } from "../lib/financials";
 import { projectCashShortfall, type StressAssumptions } from "../lib/stress";
@@ -23,6 +23,10 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
     ocfShockPct: -20, capexFloorPct: 100, rateShockBps: 200, rolloverPct: 75,
   });
   const [date, setDate] = useState("");
+  useEffect(() => {
+    const today = new Date();
+    setDate(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`);
+  }, []);
   const [selectedCik, setSelectedCik] = useState("");
   const [historyResult, setHistoryResult] = useState<{ date: string; rows: Row[] } | null>(null);
   const [pending, setPending] = useState(false);
@@ -90,8 +94,8 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
       )}
       {error && <p role="alert">{error}</p>}
       {historical && <p>Filings available through {historical.date}.</p>}
-      {date && !historical && !error && <p>Replay the selected date to view historical results.</p>}
-      {(!date || historical) && (
+      {date && !historical && !error && <p>Showing latest loaded filings. Replay the selected date to use filings available by that date.</p>}
+      {(
         <>
           {covered.length ? (
             <>

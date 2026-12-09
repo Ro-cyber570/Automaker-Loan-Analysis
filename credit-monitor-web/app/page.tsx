@@ -634,7 +634,7 @@ export default function Home() {
   const chartCompanies = focusPeers ? featured : availableChartCompanies;
   const missingChartCompanies = latest.length - availableChartCompanies.length;
   const focusedSeries = chartCompanies.some((company) => company.cik === focusedSeriesId) ? focusedSeriesId : null;
-  const { yDomain, yTickMax, yTickMin } = useMemo(() => {
+  const { yDomain, yTickMax } = useMemo(() => {
     const ciks = focusedSeries
       ? chartCompanies.filter((c) => c.cik === focusedSeries).map((c) => c.cik)
       : chartCompanies.map((c) => c.cik);
@@ -1698,12 +1698,7 @@ export default function Home() {
                                 if (metric === "cash_to_current_debt") {
                                   return yTickMax > 0 && yTickMax < 5 ? n.toFixed(1) : String(Math.round(n * 10) / 10);
                                 }
-                                if (yZoom > 1 && yTickMax - yTickMin < 6000) {
-                                  return Math.abs(n) < 1000
-                                    ? "$" + Math.round(n) + "M"
-                                    : "$" + (n / 1000).toFixed(1) + "B";
-                                }
-                                return "$" + (n / 1000).toFixed(0) + "B";
+                                return money(n);
                               }}
                             />
                             <Tooltip filterNull={false}
