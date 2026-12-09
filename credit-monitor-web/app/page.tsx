@@ -97,8 +97,6 @@ const colors = [
   "#6b705c",
   "#9a6d38",
 ];
-const workflow =
-  "https://github.com/Ro-cyber570/Automaker-Loan-Analysis/actions/workflows/load-sectors-to-neon.yml";
 const reviewMetricLabels: Record<string, string> = {
   cash_usd_m: "Cash and cash equivalents",
   current_debt_usd_m: "Current debt",
@@ -207,10 +205,7 @@ export default function Home() {
         dispatched_at: string;
         status?: string;
         conclusion?: string | null;
-        run_id?: number | null;
-        html_url?: string | null;
         updated_at?: string;
-        actor?: string;
         source?: "dashboard" | "github";
       }>
     >([]),
@@ -221,7 +216,6 @@ export default function Home() {
       params?: Record<string, string | number>;
       status: string;
       conclusion: string | null;
-      html_url: string | null;
     } | null>(null),
     [auditItems, setAuditItems] = useState<AuditItem[]>([]),
     [auditLoading, setAuditLoading] = useState(false),
@@ -303,7 +297,6 @@ export default function Home() {
           params: payload.activeRun.params,
           status: payload.activeRun.status || "queued",
           conclusion: payload.activeRun.conclusion ?? null,
-          html_url: payload.activeRun.html_url ?? null,
         });
       } else if (
         payload.latestRun &&
@@ -331,7 +324,6 @@ export default function Home() {
                   params: payload.latestRun.params,
                   status: "completed",
                   conclusion: payload.latestRun.conclusion,
-                  html_url: payload.latestRun.html_url ?? null,
                 }
           );
         }
@@ -517,7 +509,6 @@ export default function Home() {
                     ...prev,
                     status: match.status || prev.status,
                     conclusion: match.conclusion ?? null,
-                    html_url: match.html_url ?? prev.html_url,
                   }
                 : null
             );
@@ -910,7 +901,6 @@ export default function Home() {
           : `Sector ingest (${payload.industries.map((sic: string) => secSectorMap[sic] || `SIC ${sic}`).join(", ")})`,
         status: "queued",
         conclusion: null,
-        html_url: null,
       });
       refreshWorkflowHistory();
       setIngestOpen(false);
@@ -1514,17 +1504,6 @@ export default function Home() {
                 >
                   Run history
                 </button>
-                {activeJob.html_url && (
-                  <a
-                    className="source-link"
-                    href={activeJob.html_url}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    GitHub Action
-                    <ExternalLink size={13} />
-                  </a>
-                )}
                 <button
                   className="icon-button"
                   onClick={() => {
@@ -2272,15 +2251,6 @@ export default function Home() {
               links and review flags.
             </p>
           </div>
-          <a
-            className="button button-green"
-            href={workflow}
-            target="_blank"
-            rel="noreferrer"
-          >
-            Open extraction & load workflow
-            <ExternalLink size={16} />
-          </a>
           <button
             className="button button-white modal-refresh"
             onClick={() => {
@@ -2889,16 +2859,6 @@ export default function Home() {
                 <RefreshCw size={13} className={historyLoading ? "spin" : ""} />
                 Refresh
               </button>
-              <a
-                className="button button-white"
-                style={{ padding: "5px 10px", fontSize: 12 }}
-                href={workflow}
-                target="_blank"
-                rel="noreferrer"
-              >
-                GitHub Actions
-                <ExternalLink size={12} />
-              </a>
             </div>
           </div>
           {historyLoading && !workflowHistory.length ? (
@@ -2956,17 +2916,6 @@ export default function Home() {
                       </div>
                     )}
                     <div style={{ display: "flex", gap: 10, marginTop: 6, alignItems: "center" }}>
-                      {run.html_url && (
-                        <a
-                          className="source-link"
-                          href={run.html_url}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          View run
-                          <ExternalLink size={12} />
-                        </a>
-                      )}
                       {paramEntries.length > 0 && (
                         <button
                           type="button"

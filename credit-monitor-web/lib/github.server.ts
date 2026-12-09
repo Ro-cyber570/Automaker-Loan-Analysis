@@ -20,10 +20,7 @@ export type WorkflowHistoryEntry = {
   dispatched_at: string;
   status?: string;
   conclusion?: string | null;
-  run_id?: number | null;
-  html_url?: string | null;
   updated_at?: string;
-  actor?: string;
   source?: "dashboard" | "github";
 };
 
@@ -171,8 +168,7 @@ export async function dispatchWorkflow(
       }
     );
     if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`GitHub dispatch failed (${res.status}): ${text}`);
+      throw new Error(`Unable to dispatch ingestion (${res.status}).`);
     }
     activeDispatches.set(workflowFile, { request_id, started_at: Date.now() });
     await saveLocalHistoryEntry({
@@ -184,8 +180,6 @@ export async function dispatchWorkflow(
       dispatched_at: new Date().toISOString(),
       status: "queued",
       conclusion: null,
-      run_id: null,
-      html_url: null,
       source: "dashboard",
     });
     return { request_id };
@@ -201,10 +195,8 @@ type GithubRunItem = {
   path?: string;
   status: string;
   conclusion: string | null;
-  html_url: string;
   created_at: string;
   updated_at: string;
-  actor?: { login?: string };
 };
 
 export async function findRunByRequestId(requestId: string) {
@@ -224,8 +216,6 @@ export async function findRunByRequestId(requestId: string) {
       request_id: requestId,
       status: entry && Date.now() - Date.parse(entry.dispatched_at) < RUN_DISCOVERY_WINDOW_MS ? "queued" : "unconfirmed",
       conclusion: null,
-      run_id: null,
-      html_url: null,
     };
   }
   if (match.status === "completed") {
@@ -237,8 +227,6 @@ export async function findRunByRequestId(requestId: string) {
     request_id: requestId,
     status: match.status,
     conclusion: match.conclusion,
-    run_id: match.id,
-    html_url: match.html_url,
     updated_at: match.updated_at,
   };
 }
@@ -288,10 +276,7 @@ export async function listWorkflowHistory(): Promise<{
       ...entry,
       status: match.status,
       conclusion: match.conclusion,
-      run_id: match.id,
-      html_url: match.html_url,
       updated_at: match.updated_at,
-      actor: match.actor?.login,
     };
   });
 
@@ -299,24 +284,32 @@ export async function listWorkflowHistory(): Promise<{
     if (matchedGhIds.has(r.id)) continue;
     const isCompany = (r.path || "").includes("ingest-company");
     merged.push({
-      request_id: `github-${r.id}`,
+      request_id: `github-${crypto.createHash("sha256").update(String(r.id)).digest("hex")}`,
       workflow: isCompany ? "ingest-company-to-neon.yml" : "load-sectors-to-neon.yml",
       kind: isCompany ? "company" : "sector",
-      label: r.display_title || r.name,
+      label: isCompany ? "Company ingestion" : "Sector ingestion",
       params: {},
       dispatched_at: r.created_at,
       status: r.status,
       conclusion: r.conclusion,
-      run_id: r.id,
-      html_url: r.html_url,
       updated_at: r.updated_at,
-      actor: r.actor?.login,
       source: "github",
     });
   }
 
   merged.sort((a, b) => b.dispatched_at.localeCompare(a.dispatched_at));
-  const runs = merged.slice(0, 20);
+  const runs = merged.slice(0, 20).map((entry) => ({
+    request_id: entry.request_id,
+    workflow: entry.workflow,
+    kind: entry.kind,
+    label: entry.label,
+    params: entry.params,
+    dispatched_at: entry.dispatched_at,
+    status: entry.status,
+    conclusion: entry.conclusion,
+    updated_at: entry.updated_at,
+    source: entry.source,
+  }));
   const activeRun =
     runs.find((r) => r.status && !["completed", "unconfirmed", "status_unavailable"].includes(r.status)) || null;
   const latestRun = runs[0] || null;

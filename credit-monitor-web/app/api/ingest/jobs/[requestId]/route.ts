@@ -17,9 +17,9 @@ export async function GET(
   try {
     const status = await findRunByRequestId(decoded);
     return Response.json(status, { headers });
-  } catch (err) {
+  } catch {
     return Response.json(
-      { error: err instanceof Error ? err.message : "Unable to poll job status." },
+      { error: "Unable to poll job status." },
       { status: 503, headers }
     );
   }

@@ -323,3 +323,38 @@ test("audit and ingest API routes enforce strict input validation", async () => 
     assert.equal(await response.text(), "");
   }
 });
+
+test("public job responses preserve status without GitHub run details", async (t) => {
+  const previousToken = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = "test-token";
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = previousToken;
+  });
+
+  const requestId = "Company request 00000000-0000-4000-8000-000000000001";
+  const repo = "example-owner/private-repo";
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    workflow_runs: [{
+      id: 987654321,
+      name: repo,
+      display_title: requestId,
+      path: ".github/workflows/ingest-company-to-neon.yml",
+      status: "in_progress",
+      conclusion: null,
+      html_url: "https://github.com/" + repo + "/actions/runs/987654321",
+      actor: { login: "example-owner" },
+      created_at: "2026-01-01T00:00:00Z",
+    }],
+  }));
+  const { GET: listJobs } = await import("../app/api/ingest/jobs/route.ts");
+  const { GET: pollJob } = await import("../app/api/ingest/jobs/[requestId]/route.ts");
+  const history = await (await listJobs()).json();
+  const poll = await (await pollJob(new Request("http://localhost"), {
+    params: Promise.resolve({ requestId }),
+  })).json();
+
+  assert.equal(history.activeRun.status, "in_progress");
+  assert.equal(poll.status, "in_progress");
+  assert.doesNotMatch(JSON.stringify({ history, poll }), /example-owner|private-repo|html_url|run_id|987654321|actor/);
+});

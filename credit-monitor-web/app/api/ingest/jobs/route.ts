@@ -9,9 +9,9 @@ export async function GET() {
   try {
     const history = await listWorkflowHistory();
     return Response.json(history, { headers });
-  } catch (err) {
+  } catch {
     return Response.json(
-      { error: err instanceof Error ? err.message : "Unable to load workflow history." },
+      { error: "Unable to load workflow history." },
       { status: 503, headers }
     );
   }
