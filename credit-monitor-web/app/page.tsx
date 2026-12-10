@@ -591,6 +591,11 @@ export default function Home() {
   ), [companyScope, selected, start, end, industrySics]);
   const rows = useMemo(() => selectRows(all), [all, selectRows]);
   const latest = useMemo(() => companies(rows), [rows]);
+  const captiveCompanies = companies(rows.filter((row) => effectiveLiquidity(row, true).stripped))
+    .map((row) => shortName(row.company));
+  const captiveHelp = "Uses verified industrial-only cash and current debt, excluding the financing division, and recalculates cash/current debt. "
+    + (captiveCompanies.length ? `Split fields available in this selection: ${captiveCompanies.join(", ")}. ` : "No verified split fields are available in this selection. ")
+    + "Availability varies by quarter. Missing industrial fields show as unavailable; companies without split data keep consolidated values. The 12-month simulation uses consolidated inputs.";
   const alerts = latest.flatMap((row) =>
     quarterReviewChanges(row, all, rules, stripCaptive).signals.map((signal) => ({ ...signal, row }))
   ).sort((a, b) => Number(b.isNew) - Number(a.isNew));
@@ -1394,11 +1399,13 @@ export default function Home() {
               className={"toggle-pill " + (stripCaptive ? "active" : "")}
               aria-pressed={stripCaptive}
               onClick={() => setStripCaptive((v) => !v)}
-              title="Use industrial-only liquidity where a verified captive-finance split is available"
+              title={captiveHelp}
+              aria-describedby="captive-finance-help"
             >
               <SlidersHorizontal size={14} />
               Strip captive finance
             </button>
+            <span id="captive-finance-help" className="sr-only">{captiveHelp}</span>
             <button
               className="button button-white"
               onClick={() => {
