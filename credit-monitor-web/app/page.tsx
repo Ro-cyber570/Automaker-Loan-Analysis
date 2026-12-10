@@ -569,10 +569,17 @@ export default function Home() {
       .slice(0, 40);
   }, [secSectors, sectorQuery]);
   const directory = useMemo(() => companies(all), [data]);
+  const selectCompanyRows = useCallback((observations: Row[]) => observations.filter(
+    (r) =>
+      (companyScope !== "watchlist" || selected.includes(r.cik)) &&
+      (companyScope !== "peers" || (r.revenue_rank != null && r.is_selected !== false)) &&
+      (industrySics === null || industrySics.includes(r.sic))
+  ), [companyScope, selected, industrySics]);
   const years = useMemo(
-    () => [...new Set(all.map((r) => r.fiscal_year))].sort((a, b) => a - b),
-    [data]
+    () => [...new Set(selectCompanyRows(all).map((r) => r.fiscal_year))].sort((a, b) => a - b),
+    [all, selectCompanyRows]
   );
+  useEffect(() => { setStart(null); setEnd(null); }, [all, selectCompanyRows]);
   const start = startYear ?? years[0] ?? 0;
   const end = endYear ?? years.at(-1) ?? 0;
   useEffect(() => { setXRange(null); }, [start, end]);
@@ -581,14 +588,9 @@ export default function Home() {
   const ratioFence = useMemo(() => coverageUpperFence(all, stripCaptive), [all, stripCaptive]);
   const industries = [...new Set(all.map((r) => r.sic))].sort();
   const checkedIndustries = industries.filter((sic) => industrySics === null || industrySics.includes(sic));
-  const selectRows = useCallback((observations: Row[]) => observations.filter(
-    (r) =>
-      (companyScope !== "watchlist" || selected.includes(r.cik)) &&
-      (companyScope !== "peers" || (r.revenue_rank != null && r.is_selected !== false)) &&
-      r.fiscal_year >= start &&
-      r.fiscal_year <= end &&
-      (industrySics === null || industrySics.includes(r.sic))
-  ), [companyScope, selected, start, end, industrySics]);
+  const selectRows = useCallback((observations: Row[]) => selectCompanyRows(observations).filter(
+    (r) => r.fiscal_year >= start && r.fiscal_year <= end
+  ), [selectCompanyRows, start, end]);
   const rows = useMemo(() => selectRows(all), [all, selectRows]);
   const latest = useMemo(() => companies(rows), [rows]);
   const captiveCompanies = companies(rows.filter((row) => effectiveLiquidity(row, true).stripped))
