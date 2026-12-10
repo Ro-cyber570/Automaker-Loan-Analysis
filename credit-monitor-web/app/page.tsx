@@ -53,6 +53,7 @@ import {
   buildDashboardReportHtml,
   buildReviewMemoMarkdown,
   companies,
+  companyRangeSummary,
   csvText,
   dashboardMetrics,
   dashboardMetricValue,
@@ -190,6 +191,7 @@ export default function Home() {
     [ingestSubmitting, setIngestSubmitting] = useState(false),
     [ingestRecheck, setIngestRecheck] = useState(false),
     [ingestError, setIngestError] = useState(""),
+    [ingestNotice, setIngestNotice] = useState(""),
     [historyOpen, setHistoryOpen] = useState(false),
     [historyLoading, setHistoryLoading] = useState(false),
     [actionsStatus, setActionsStatus] = useState<{
@@ -263,9 +265,8 @@ export default function Home() {
     height: number;
     width: number;
   } | null>(null);
-  async function readData() {
+  async function readData(requested?: Record<string, string | number>) {
     setLoading(true);
-    setData(null);
     setError("");
     try {
       const response = await fetch("/api/financials", { cache: "no-store" });
@@ -273,6 +274,10 @@ export default function Home() {
       if (!response.ok) throw Error(result.error || "Unable to read data.");
       result.rows = normalizeRows(result.rows);
       setData(result);
+      if (requested?.cik && Number.isInteger(Number(requested.start_year)) && Number.isInteger(Number(requested.end_year))) {
+        const company = result.rows.find((row: Row) => row.cik === String(requested.cik));
+        setIngestNotice(`Ingestion finished for ${company ? shortName(company.company) : `CIK ${requested.cik}`}. ${companyRangeSummary(result.rows, String(requested.cik), Number(requested.start_year), Number(requested.end_year))} Only published filings that the pipeline can extract are loaded; unpublished quarters remain unavailable.`);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to read data.");
     } finally {
@@ -289,7 +294,7 @@ export default function Home() {
       setWorkflowHistory(runs);
       if (payload.actionsStatus) setActionsStatus(payload.actionsStatus);
       if (payload.activeRun) {
-        setActiveJob({
+        setActiveJob((previous) => previous && !["completed", "unconfirmed", "status_unavailable"].includes(previous.status) ? previous : {
           request_id: payload.activeRun.request_id,
           label: payload.activeRun.label,
           kind: payload.activeRun.kind,
@@ -470,6 +475,7 @@ export default function Home() {
             notice: payload.notice || "",
           });
           if (
+            !ingestRecheck &&
             typeof payload.earliest_report_year === "number" &&
             payload.earliest_report_year > ingestStart
           ) {
@@ -517,7 +523,7 @@ export default function Home() {
             if (match.status === "completed") {
               if (match.conclusion === "success") {
                 setToast(`${activeJob.label} completed. Refreshing dataset.`);
-                readData();
+                readData(activeJob.params);
               } else {
                 setToast(
                   `${activeJob.label} failed (${(match.conclusion || "error").replace("_", " ")}).`
@@ -538,7 +544,7 @@ export default function Home() {
           refreshWorkflowHistory();
           if (job.conclusion === "success") {
             setToast(`${activeJob.label} completed. Refreshing dataset.`);
-            readData();
+            readData(activeJob.params);
           } else {
             setToast(
               `${activeJob.label} failed (${(job.conclusion || "error").replace("_", " ")}).`
@@ -579,7 +585,8 @@ export default function Home() {
     () => [...new Set(selectCompanyRows(all).map((r) => r.fiscal_year))].sort((a, b) => a - b),
     [all, selectCompanyRows]
   );
-  useEffect(() => { setStart(null); setEnd(null); }, [all, selectCompanyRows]);
+  useEffect(() => { setStart(null); setEnd(null); }, [selectCompanyRows]);
+  const rangeCompanies = useMemo(() => companies(selectCompanyRows(all)), [all, selectCompanyRows]);
   const start = startYear ?? years[0] ?? 0;
   const end = endYear ?? years.at(-1) ?? 0;
   useEffect(() => { setXRange(null); }, [start, end]);
@@ -922,6 +929,8 @@ export default function Home() {
       }
       setActiveJob({
         request_id: payload.request_id,
+        kind: isCompany ? "company" : "sector",
+        params: isCompany ? { cik: chosenCik.padStart(10, "0"), start_year: ingestStart, end_year: ingestEnd } : {},
         label: isCompany
           ? `Company ingest (${chosenLabel || chosenCik})`
           : `Sector ingest (${payload.industries.map((sic: string) => secSectorMap[sic] || `SIC ${sic}`).join(", ")})`,
@@ -929,6 +938,7 @@ export default function Home() {
         conclusion: null,
       });
       refreshWorkflowHistory();
+      setIngestNotice("");
       setIngestOpen(false);
       setToast(payload.skipped_industries?.length
         ? `Request queued for missing data. Skipped ${payload.skipped_industries.length} already loaded industries.`
@@ -1396,6 +1406,21 @@ export default function Home() {
             <button className="filter-reset" onClick={reset}>
               Reset
             </button>
+            {rangeCompanies.length === 1 && (
+              <button type="button" className="button button-white" onClick={() => {
+                setIngestTab("company");
+                setChosenCik(rangeCompanies[0].cik);
+                setChosenLabel(rangeCompanies[0].company);
+                setTickerQuery("");
+                setIngestStart(start);
+                setIngestEnd(end);
+                setIngestRecheck(true);
+                setIngestError("");
+                setIngestOpen(true);
+              }}>
+                <RefreshCw size={15} /> Refresh selected years
+              </button>
+            )}
             <button
               className={"toggle-pill " + (stripCaptive ? "active" : "")}
               aria-pressed={stripCaptive}
@@ -1432,6 +1457,7 @@ export default function Home() {
               Save selection
             </button>
           </section>
+          {ingestNotice && <p className="section-callout" role="status">{ingestNotice}</p>}
           <div className="context-line">
             <span>
               {scopedCoverage.first && latestDate && `Periods in view ${scopedCoverage.first.period_end} to ${latestDate} \u00b7 `}
@@ -1547,7 +1573,7 @@ export default function Home() {
               <TriangleAlert size={25} />
               <h2>Financial data is unavailable</h2>
               <p>{error}</p>
-              <button className="button button-white" onClick={readData}>
+              <button className="button button-white" onClick={() => readData()}>
                 Try again
               </button>
             </div>
@@ -1556,7 +1582,9 @@ export default function Home() {
             <div className="empty-panel">
               <Building2 size={30} />
               <h2>{industrySics?.length === 0 ? "Select an industry to continue" : "No observations match these filters"}</h2>
-              <p>Try another company selection, industry, or fiscal-year range.</p>
+              <p>{rangeCompanies.length === 1
+                ? `${companyRangeSummary(all, rangeCompanies[0].cik, start, end)} Use Refresh selected years to check for published filings.`
+                : "Try another company selection, industry, or fiscal-year range."}</p>
               <button className="button button-green" onClick={reset}>
                 Reset filters
               </button>
@@ -2600,7 +2628,7 @@ export default function Home() {
       })()}
       {ingestOpen && (
         <Modal
-          title="Add company or sector"
+          title={ingestRecheck ? "Refresh selected years" : "Add company or sector"}
           close={() => setIngestOpen(false)}
           wide
         >
@@ -2820,6 +2848,7 @@ export default function Home() {
             <div className="section-callout">
               <ShieldCheck size={18} />
               <p>
+                {ingestTab === "company" && chosenCik && `${companyRangeSummary(all, chosenCik.padStart(10, "0"), ingestStart, ingestEnd)} `}
                 {ingestRecheck
                   ? "Recheck this company’s filing data even if its quarters are already loaded."
                   : "FilingSignal checks the requested years and ranks first. Requests for missing data are processed in the background."}

@@ -329,6 +329,22 @@ export function reportingCoverage(rows: Row[]) {
   return { first, last };
 }
 
+export function companyRangeSummary(rows: Row[], cik: string, first: number, last: number) {
+  if (!Number.isInteger(first) || !Number.isInteger(last) || first < 2009 || last > new Date().getUTCFullYear() || first > last) {
+    return "Choose a valid fiscal-year range.";
+  }
+  const observations = rows.filter((row) => row.cik === cik && row.fiscal_year >= first && row.fiscal_year <= last);
+  const periods = new Set(observations.map((row) => `${row.fiscal_year}/${row.fiscal_quarter}`));
+  const missingYears = [];
+  for (let year = first; year <= last; year++) {
+    if (!observations.some((row) => row.fiscal_year === year)) missingYears.push(year);
+  }
+  const latest = reportingCoverage(observations).last;
+  return `${periods.size} loaded quarter${periods.size === 1 ? "" : "s"} for FY ${first}–${last}.`
+    + (latest ? ` Latest period end: ${latest.period_end}.` : " No data present for this range.")
+    + (latest && missingYears.length ? ` No data present for FY ${missingYears.join(", ")}.` : "");
+}
+
 export function endsBeforeLatestQuarter(period: string, latest: string | undefined) {
   if (!latest) return false;
   const quarter = (date: string) =>

@@ -36,7 +36,7 @@ export async function POST(request: Request) {
   }
   try {
     const covered = await companyAlreadyLoaded(cik, startYear, endYear);
-    if (covered && !(body.recheck === true && process.env.NODE_ENV !== "production")) {
+    if (covered && body.recheck !== true) {
       return Response.json({ status: "already_available", cik, message: "This company already has quarterly data for the requested years." }, { headers });
     }
     const agent = process.env.SEC_USER_AGENT?.trim();

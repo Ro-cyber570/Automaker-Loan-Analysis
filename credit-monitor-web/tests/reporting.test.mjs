@@ -13,6 +13,7 @@ import {
   buildDashboardReportHtml,
   buildReviewMemoMarkdown,
   companies,
+  companyRangeSummary,
   csvText,
   effectiveLiquidity,
   endsBeforeLatestQuarter,
@@ -136,6 +137,20 @@ test("duplicate requests require every requested quarter, sector and rank", () =
   assert.equal(hasRequestedCoverage(rows, 2025, 2025, ["3711", "2834"], 1), false);
 });
 
+test("range coverage distinguishes partial years, missing years and duplicate observations", () => {
+  const rows = [
+    { cik: "A", fiscal_year: 2024, fiscal_quarter: 4, period_end: "2024-12-31" },
+    { cik: "A", fiscal_year: 2025, fiscal_quarter: 1, period_end: "2025-03-31" },
+    { cik: "A", fiscal_year: 2025, fiscal_quarter: 1, period_end: "2025-03-31" },
+    { cik: "B", fiscal_year: 2025, fiscal_quarter: 2, period_end: "2025-06-30" },
+  ];
+  assert.match(companyRangeSummary(rows, "A", 2025, 2025), /1 loaded quarter.*Latest period end: 2025-03-31/);
+  assert.match(companyRangeSummary(rows, "A", 2024, 2026), /2 loaded quarters.*No data present for FY 2026/);
+  assert.match(companyRangeSummary(rows, "A", 2026, 2026), /0 loaded quarters.*No data present for this range/);
+  assert.match(companyRangeSummary(rows, "A", 2, 2025), /Choose a valid/);
+  assert.match(companyRangeSummary(rows, "A", 2025, 999999999), /Choose a valid/);
+});
+
 
 test("production ingestion dispatches without CAPTCHA and retains the active-run guard", async (t) => {
   const keys = ["NODE_ENV", "GH_TOKEN", "NEON_DATABASE_URL", "SEC_USER_AGENT"];
@@ -148,7 +163,8 @@ test("production ingestion dispatches without CAPTCHA and retains the active-run
   process.env.GH_TOKEN = "test-token";
   process.env.NEON_DATABASE_URL = "postgres://example:example@localhost/captcha-removal-test";
   delete process.env.SEC_USER_AGENT;
-  t.mock.method(pg.Pool.prototype, "query", async () => ({ rows: [] }));
+  let coverage = [];
+  t.mock.method(pg.Pool.prototype, "query", async () => ({ rows: coverage }));
   const dispatched = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (options?.method === "POST") {
@@ -159,9 +175,14 @@ test("production ingestion dispatches without CAPTCHA and retains the active-run
     return Response.json({ workflow_runs: [] });
   });
   for (const [post, body] of [
-    [ingestCompanyPost, { cik: "123", start_year: 2024, end_year: 2024 }],
+    [ingestCompanyPost, { cik: "123", start_year: 2024, end_year: 2024, recheck: true }],
     [ingestSectorPost, { industries: "3711", top_n: 1, start_year: 2024, end_year: 2024 }],
   ]) {
+    if (post === ingestCompanyPost) {
+      coverage = [1, 2, 3, 4].map(fiscal_quarter => ({ fiscal_year: 2024, fiscal_quarter }));
+      const existing = await post(new Request("http://localhost/api/ingest", { method: "POST", body: JSON.stringify({ ...body, recheck: false }) }));
+      assert.equal((await existing.json()).status, "already_available");
+    } else coverage = [];
     const request = () => new Request("http://localhost/api/ingest", { method: "POST", body: JSON.stringify(body) });
     const response = await post(request());
     assert.equal(response.status, 202);
