@@ -1236,8 +1236,13 @@ export default function Home() {
                   </div>
                   <div className="picker-meta">
                     {filteredDirectory.length} in loaded directory · SEC universe enabled
+                  </div>
+                  <div className="picker-meta">
                     <button onClick={() => setCompanyScope("all")}>
                       Show all companies
+                    </button>
+                    <button type="button" onClick={() => { setSelected([]); setCompanyScope("watchlist"); }}>
+                      Deselect all
                     </button>
                   </div>
                   <div className="picker-list">
@@ -1349,7 +1354,8 @@ export default function Home() {
                   min={2009}
                   max={currentYear}
                   key={`start-${start}`}
-                  defaultValue={start}
+                  defaultValue={start || ""}
+                  disabled={!years.length}
                   onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
                   onBlur={(e) => {
                     const y = e.currentTarget.valueAsNumber;
@@ -1371,7 +1377,8 @@ export default function Home() {
                   min={2009}
                   max={currentYear}
                   key={`end-${end}`}
-                  defaultValue={end}
+                  defaultValue={end || ""}
+                  disabled={!years.length}
                   onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
                   onBlur={(e) => {
                     const y = e.currentTarget.valueAsNumber;
