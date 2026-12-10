@@ -600,7 +600,6 @@ export default function Home() {
     : 0;
   const scopedCoverage = useMemo(() => reportingCoverage(rows), [rows]);
   const latestDate = scopedCoverage.last?.period_end;
-  const scopeLabel = { peers: "Ranked sector peers", all: "All loaded companies", watchlist: "Watchlist" }[companyScope];
   const chartData = useMemo(() => {
     const periods = new Map<string, Record<string, unknown>>();
     const latestBasis = new Map(latest.map((row) => [row.cik, dashboardMetricBasis(row, metric, stripCaptive)]));
@@ -1425,18 +1424,7 @@ export default function Home() {
               Save selection
             </button>
           </section>
-          <p className="year-coverage-note" aria-live="polite">
-            {years.length} fiscal year{years.length === 1 ? "" : "s"} loaded
-            {years.length > 0 && ` (${years[0]}–${years.at(-1)})`}. To add more years, rerun the GitHub Action with the desired range.
-          </p>
           <div className="context-line">
-            <span>
-              <span className="context-dot" />
-              {scopeLabel}<span className="dot-separator">{"\u00b7"}</span>
-              {latest.length} companies<span className="dot-separator">·</span>
-              {rows.length} company-quarters
-              <span className="dot-separator">·</span>FY {start || "\u2014"}–{end || "\u2014"}
-            </span>
             <span>
               {scopedCoverage.first && latestDate && `Periods in view ${scopedCoverage.first.period_end} to ${latestDate} \u00b7 `}
               USD millions unless stated otherwise

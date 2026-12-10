@@ -584,11 +584,6 @@ main {
   font-size: 12px;
   margin: 12px 0 18px;
 }
-.year-coverage-note {
-  color: var(--muted);
-  font-size: 12px;
-  margin: 8px 0;
-}
 .dot-separator {
   margin: 0 7px;
 }
