@@ -1168,14 +1168,6 @@ export default function Home() {
               <p>{subtitles[view]}</p>
             </div>
           </div>
-          {coverage.first && datasetEnd && (
-            <p className="muted-note">
-              Historical reporting coverage {coverage.first.period_end} to {datasetEnd}
-              {data?.captured_at && (
-                <>. {data.source === "snapshot" ? "Snapshot captured" : "Dataset loaded"} {data.captured_at.slice(0, 10)}</>
-              )}
-            </p>
-          )}
           <section className="filter-bar" aria-label="Dataset filters">
             <label className="select-wrap">
               <span className="sr-only">Company scope</span>
