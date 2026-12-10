@@ -730,6 +730,7 @@ main {
 .line-chart-container {
   --chart-height: clamp(340px, 44dvh, 650px);
   flex: 1 0 var(--chart-height);
+  height: var(--chart-height);
   min-height: var(--chart-height);
   position: relative;
 }
@@ -1253,6 +1254,7 @@ th {
   }
   .line-chart-container {
     --chart-height: 235px;
+    flex: 0 0 var(--chart-height);
   }
   .line-chart-container.with-brush {
     --chart-height: 260px;
@@ -1598,4 +1600,10 @@ th {
 
 .stress-chart {
   margin: 1rem 0;
+}
+.line-chart-container,
+.flow-chart,
+.stress-chart {
+  min-width: 0;
+  max-width: 100%;
 }

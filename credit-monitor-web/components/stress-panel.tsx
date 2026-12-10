@@ -104,7 +104,7 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
                 <ResponsiveContainer width="100%" height={Math.max(190, chart.length * 34 + 42)}>
                   <BarChart layout="vertical" data={chart} margin={{ top: 8, right: 24, left: 8 }}>
                     <CartesianGrid horizontal={false} stroke="var(--chart-grid)" />
-                    <XAxis type="number" tickFormatter={money} stroke="var(--chart-axis)" />
+                    <XAxis type="number" tickFormatter={money} minTickGap={24} tick={{ fontSize: 11 }} stroke="var(--chart-axis)" />
                     <YAxis type="category" dataKey="company" width={125} tick={{ fontSize: 11, fill: "var(--chart-axis)" }} />
                     <ReferenceLine x={0} stroke="var(--chart-zero)" />
                     <Tooltip formatter={(value) => [money(Number(value)), "Projected ending cash"]} />
