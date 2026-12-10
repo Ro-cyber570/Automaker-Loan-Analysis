@@ -895,7 +895,8 @@ main {
   gap: 8px;
   margin: 5px 0;
 }
-.table-scroll {
+.table-scroll,
+.table-wrap {
   overflow: auto;
 }
 table {
@@ -1168,6 +1169,56 @@ th {
   }
   .company-picker {
     flex-basis: 100%;
+    min-width: 0;
+  }
+  .filter-bar > *,
+  .select-wrap select,
+  .panel-heading > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .company-trigger > span:not(.selection-count) {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .company-trigger svg,
+  .select-wrap svg,
+  .selection-count {
+    flex-shrink: 0;
+  }
+  .company-picker .picker-popover {
+    left: 0;
+    width: 100%;
+  }
+  .industry-picker {
+    position: static;
+  }
+  .industry-popover {
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+  .panel-heading,
+  .picker-meta,
+  .job-banner {
+    flex-wrap: wrap;
+  }
+  .job-banner-left {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .job-banner-left svg {
+    flex-shrink: 0;
+  }
+  .toast {
+    max-width: calc(100vw - 36px);
+  }
+  .breadcrumb > span,
+  .breadcrumb > svg {
+    display: none;
+  }
+  .top-actions {
+    gap: 8px;
   }
   .connection-banner {
     align-items: flex-start;
@@ -1308,6 +1359,7 @@ th {
 }
 .ingest-field {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 5px;
   margin-bottom: 12px;
@@ -1315,6 +1367,8 @@ th {
 }
 .ingest-field input,
 .ingest-field select {
+  min-width: 0;
+  max-width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1509,6 +1563,12 @@ th {
 .stress-panel {
   margin-block: 1rem;
   padding: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.stress-panel select,
+.stress-replay input {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .stress-controls, .stress-replay {
