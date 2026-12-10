@@ -117,7 +117,7 @@ type CompanyScope = "peers" | "all" | "watchlist";
 const emptyRows: Row[] = [];
 const localRecheck = process.env.NODE_ENV !== "production";
 const titles = {
-  overview: "Financial overview",
+  overview: "Company financial monitor",
   companies: "Company review",
   quality: "Data quality",
   sources: "Filing register",
@@ -1160,7 +1160,7 @@ export default function Home() {
           <div className="page-heading">
             <div>
               <div className="eyebrow">COMPANY FINANCIAL MONITOR</div>
-              <h1>{titles[view]}</h1>
+              <h1 className={view === "overview" ? "sr-only" : undefined}>{titles[view]}</h1>
               <p>{subtitles[view]}</p>
             </div>
           </div>
