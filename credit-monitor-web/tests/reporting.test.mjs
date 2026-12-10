@@ -175,12 +175,12 @@ test("production ingestion dispatches without CAPTCHA and retains the active-run
     return Response.json({ workflow_runs: [] });
   });
   for (const [post, body] of [
-    [ingestCompanyPost, { cik: "123", start_year: 2024, end_year: 2024, recheck: true }],
+    [ingestCompanyPost, { ciks: ["123", "456", "0000000123"], start_year: 2024, end_year: 2024, recheck: true }],
     [ingestSectorPost, { industries: "3711", top_n: 1, start_year: 2024, end_year: 2024 }],
   ]) {
     if (post === ingestCompanyPost) {
       coverage = [1, 2, 3, 4].map(fiscal_quarter => ({ fiscal_year: 2024, fiscal_quarter }));
-      const existing = await post(new Request("http://localhost/api/ingest", { method: "POST", body: JSON.stringify({ ...body, recheck: false }) }));
+      const existing = await post(new Request("http://localhost/api/ingest", { method: "POST", body: JSON.stringify({ cik: "123", start_year: 2024, end_year: 2024 }) }));
       assert.equal((await existing.json()).status, "already_available");
     } else coverage = [];
     const request = () => new Request("http://localhost/api/ingest", { method: "POST", body: JSON.stringify(body) });
@@ -190,6 +190,7 @@ test("production ingestion dispatches without CAPTCHA and retains the active-run
     assert.equal((await post(request())).status, 429);
   }
   assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[0].inputs.cik, "0000000123,0000000456");
   assert.ok(dispatched.every(({ ref, inputs }) => ref === "main" && inputs.start_year === "2024" && inputs.request_id));
 });
 
@@ -356,6 +357,16 @@ test("audit and ingest API routes enforce strict input validation", async () => 
     })
   );
   assert.equal(badCompany.status, 400);
+  for (const ciks of [[], "123", ["123;echo unsafe"], [123], Array(26).fill("123")]) {
+    const response = await ingestCompanyPost(new Request("http://localhost/api/ingest/company", {
+      method: "POST", body: JSON.stringify({ ciks, recheck: true }),
+    }));
+    assert.equal(response.status, 400);
+  }
+  const unconfirmedBatch = await ingestCompanyPost(new Request("http://localhost/api/ingest/company", {
+    method: "POST", body: JSON.stringify({ ciks: ["123", "456"], start_year: 2024, end_year: 2024 }),
+  }));
+  assert.equal(unconfirmedBatch.status, 400);
 
   const badSector = await ingestSectorPost(
     new Request("http://localhost/api/ingest/sector", {

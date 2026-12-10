@@ -274,9 +274,12 @@ export default function Home() {
       if (!response.ok) throw Error(result.error || "Unable to read data.");
       result.rows = normalizeRows(result.rows);
       setData(result);
-      if (requested?.cik && Number.isInteger(Number(requested.start_year)) && Number.isInteger(Number(requested.end_year))) {
-        const company = result.rows.find((row: Row) => row.cik === String(requested.cik));
-        setIngestNotice(`Ingestion finished for ${company ? shortName(company.company) : `CIK ${requested.cik}`}. ${companyRangeSummary(result.rows, String(requested.cik), Number(requested.start_year), Number(requested.end_year))} Only published filings that the pipeline can extract are loaded; unpublished quarters remain unavailable.`);
+      if ((requested?.ciks || requested?.cik) && Number.isInteger(Number(requested.start_year)) && Number.isInteger(Number(requested.end_year))) {
+        const summaries = String(requested.ciks || requested.cik).split(",").map((cik) => {
+          const company = result.rows.find((row: Row) => row.cik === cik);
+          return `${company ? shortName(company.company) : `CIK ${cik}`}: ${companyRangeSummary(result.rows, cik, Number(requested.start_year), Number(requested.end_year))}`;
+        });
+        setIngestNotice(`Ingestion finished.\n${summaries.join("\n")}\nOnly published filings that the pipeline can extract are loaded; unpublished quarters remain unavailable.`);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to read data.");
@@ -646,6 +649,7 @@ export default function Home() {
   }, [rows, chartData, metric, stripCaptive]);
   const focusPeers = companyScope === "peers" && !showAllPeers;
   const chartCompanies = focusPeers ? featured : availableChartCompanies;
+  const refreshCompanies = view === "overview" && chartCompanies.length ? chartCompanies : rangeCompanies;
   const missingChartCompanies = latest.length - availableChartCompanies.length;
   const focusedSeries = chartCompanies.some((company) => company.cik === focusedSeriesId) ? focusedSeriesId : null;
   const { yDomain, yTickMax } = useMemo(() => {
@@ -887,6 +891,34 @@ export default function Home() {
     URL.revokeObjectURL(url);
     setToast(`Exported ${format.toUpperCase()} analyst review record.`);
   };
+  async function refreshSelectedYears() {
+    setIngestSubmitting(true);
+    setIngestNotice("");
+    try {
+      const ciks = refreshCompanies.map((company) => company.cik);
+      const response = await fetch("/api/ingest/company", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ciks, start_year: start, end_year: end, recheck: true }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "Unable to refresh selected companies.");
+      setActiveJob({
+        request_id: payload.request_id,
+        kind: "company",
+        params: { ciks: payload.ciks.join(","), start_year: start, end_year: end },
+        label: `Refresh ${ciks.length} ${ciks.length === 1 ? "company" : "companies"} (FY ${start}–${end})`,
+        status: "queued",
+        conclusion: null,
+      });
+      refreshWorkflowHistory();
+      setToast("Refresh queued for the companies in view. Track progress in Pipeline runs.");
+    } catch (error) {
+      setIngestNotice(error instanceof Error ? error.message : "Unable to refresh selected companies.");
+    } finally {
+      setIngestSubmitting(false);
+    }
+  }
   async function submitIngest(e: React.FormEvent) {
     e.preventDefault();
     setIngestError("");
@@ -1406,19 +1438,11 @@ export default function Home() {
             <button className="filter-reset" onClick={reset}>
               Reset
             </button>
-            {rangeCompanies.length === 1 && (
-              <button type="button" className="button button-white" onClick={() => {
-                setIngestTab("company");
-                setChosenCik(rangeCompanies[0].cik);
-                setChosenLabel(rangeCompanies[0].company);
-                setTickerQuery("");
-                setIngestStart(start);
-                setIngestEnd(end);
-                setIngestRecheck(true);
-                setIngestError("");
-                setIngestOpen(true);
-              }}>
-                <RefreshCw size={15} /> Refresh selected years
+            {refreshCompanies.length > 0 && (
+              <button type="button" className="button button-white" onClick={refreshSelectedYears}
+                disabled={ingestSubmitting}
+                title={`Refresh FY ${start}–${end} for ${refreshCompanies.map((company) => shortName(company.company)).join(", ")}`}>
+                <RefreshCw size={15} /> {ingestSubmitting ? "Queuing refresh…" : "Refresh selected years"}
               </button>
             )}
             <button
@@ -1457,7 +1481,7 @@ export default function Home() {
               Save selection
             </button>
           </section>
-          {ingestNotice && <p className="section-callout" role="status">{ingestNotice}</p>}
+          {ingestNotice && <p className="section-callout" role="status" style={{ whiteSpace: "pre-line" }}>{ingestNotice}</p>}
           <div className="context-line">
             <span>
               {scopedCoverage.first && latestDate && `Periods in view ${scopedCoverage.first.period_end} to ${latestDate} \u00b7 `}

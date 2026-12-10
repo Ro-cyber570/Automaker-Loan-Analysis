@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       cik:
-        description: SEC CIK (1-10 digits)
+        description: SEC CIK or comma-separated CIKs (1-10 digits each)
         type: string
         required: true
       start_year:
@@ -46,6 +46,8 @@ jobs:
           START_YEAR: ${{ inputs.start_year }}
           END_YEAR: ${{ inputs.end_year }}
         shell: bash
-        run: >-
-          python scripts/ingest_company.py
-          --cik "$CIK" --start-year "$START_YEAR" --end-year "$END_YEAR"
+        run: |
+          IFS=',' read -ra companies <<< "$CIK"
+          for company in "${companies[@]}"; do
+            python scripts/ingest_company.py --cik "$company" --start-year "$START_YEAR" --end-year "$END_YEAR"
+          done

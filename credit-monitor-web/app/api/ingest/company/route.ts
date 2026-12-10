@@ -7,18 +7,20 @@ export const runtime = "nodejs";
 const headers = { "Cache-Control": "private, no-store" };
 
 export async function POST(request: Request) {
-  let body: { cik?: string; label?: string; start_year?: number; end_year?: number; recheck?: boolean };
+  let body: { cik?: string; ciks?: string[]; label?: string; start_year?: number; end_year?: number; recheck?: boolean };
   try {
     body = await request.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
   } catch {
     return Response.json({ error: "Invalid JSON payload." }, { status: 400, headers });
   }
-  const cikRaw = String(body.cik || "").trim();
-  if (!/^\d{1,10}$/.test(cikRaw)) {
-    return Response.json({ error: "Provide a valid 1-10 digit SEC CIK." }, { status: 400, headers });
+  const rawCiks = body.ciks === undefined ? [body.cik] : body.ciks;
+  if (!Array.isArray(rawCiks) || !rawCiks.length || rawCiks.length > 25 ||
+    rawCiks.some((value) => typeof value !== "string" || !/^\d{1,10}$/.test(value.trim()))) {
+    return Response.json({ error: "Provide 1 to 25 valid SEC CIKs (1-10 digits each)." }, { status: 400, headers });
   }
-  const cik = cikRaw.padStart(10, "0");
+  const ciks = [...new Set(rawCiks.map((value) => value!.trim().padStart(10, "0")))];
+  const cik = ciks[0];
   const currentYear = new Date().getUTCFullYear();
   const startYear = Number(body.start_year ?? Math.max(2009, currentYear - 4));
   const endYear = Number(body.end_year ?? currentYear);
@@ -35,12 +37,15 @@ export async function POST(request: Request) {
     );
   }
   try {
-    const covered = await companyAlreadyLoaded(cik, startYear, endYear);
+    if (ciks.length > 1 && body.recheck !== true) {
+      return Response.json({ error: "Multiple companies require an explicit refresh request." }, { status: 400, headers });
+    }
+    const covered = ciks.length === 1 && await companyAlreadyLoaded(cik, startYear, endYear);
     if (covered && body.recheck !== true) {
       return Response.json({ status: "already_available", cik, message: "This company already has quarterly data for the requested years." }, { headers });
     }
     const agent = process.env.SEC_USER_AGENT?.trim();
-    if (agent && agent.includes("@")) {
+    if (ciks.length === 1 && agent && agent.includes("@")) {
       try {
         const subRes = await fetch(`https://data.sec.gov/submissions/CIK${cik}.json`, {
           headers: { "User-Agent": agent, Accept: "application/json" },
@@ -78,12 +83,12 @@ export async function POST(request: Request) {
         // Proceed with GitHub workflow dispatch if SEC precheck times out
       }
     }
-    const labelText = (process.env.NODE_ENV === "production" ? "" : String(body.label || "").trim().slice(0, 100)) || `CIK ${cik}`;
+    const labelText = ciks.length > 1 ? `${ciks.length} companies` : (process.env.NODE_ENV === "production" ? "" : String(body.label || "").trim().slice(0, 100)) || `CIK ${cik}`;
     const result = await dispatchWorkflow(
       "ingest-company-to-neon.yml",
       "Company request",
       {
-        cik,
+        cik: ciks.join(","),
         start_year: String(startYear),
         end_year: String(endYear),
       },
@@ -92,6 +97,7 @@ export async function POST(request: Request) {
         label: `Company ingest (${labelText})`,
         params: {
           cik,
+          ciks: ciks.join(","),
           company: labelText,
           start_year: startYear,
           end_year: endYear,
@@ -99,7 +105,7 @@ export async function POST(request: Request) {
       }
     );
     return Response.json(
-      { ...result, cik, status: "queued" },
+      { ...result, cik, ciks, status: "queued" },
       { status: 202, headers }
     );
   } catch (err) {
