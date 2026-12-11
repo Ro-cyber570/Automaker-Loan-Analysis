@@ -310,6 +310,20 @@ export function liquidityChanges(r: Row, rows: Row[], stripCaptive = false) {
   };
 }
 
+export function rankedPeerRows(rows: Row[]) {
+  const ranked = rows.filter((row) => row.revenue_rank != null && row.is_selected !== false);
+  const latestYear = new Map<string, number>();
+  for (const row of ranked) {
+    latestYear.set(row.sic, Math.max(latestYear.get(row.sic) ?? 0, row.fiscal_year));
+  }
+  const latestMembers = new Set(ranked
+    .filter((row) => row.fiscal_year === latestYear.get(row.sic))
+    .map((row) => `${row.sic}/${row.cik}`));
+  // Annual rankings lag quarterly filings; keep following the latest ranked members.
+  return rows.filter((row) => (row.revenue_rank != null && row.is_selected !== false) ||
+    (row.fiscal_year > (latestYear.get(row.sic) ?? Infinity) && latestMembers.has(`${row.sic}/${row.cik}`)));
+}
+
 export function companies(rows: Row[]) {
   const map = new Map<string, Row>();
   for (const r of rows) {

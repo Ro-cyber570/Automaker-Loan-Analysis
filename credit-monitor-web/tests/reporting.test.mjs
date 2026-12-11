@@ -20,6 +20,7 @@ import {
   featuredPeers,
   coverageUpperFence,
   reportingCoverage,
+  rankedPeerRows,
   liquidityChanges,
   money,
   normalizeRows,
@@ -426,6 +427,23 @@ test("public job responses preserve status without GitHub run details", async (t
   const rerun = await (await listJobs()).json();
   assert.match(rerun.latestRun.failure_reason, /could not be identified/);
   assert.doesNotMatch(JSON.stringify(rerun), /private-repo/);
+});
+
+test("ranked peers include newer quarterly facts until their industry has newer rankings", () => {
+  const row = (cik, year, rank = null, sic = "one") => ({
+    cik, sic, fiscal_year: year, revenue_rank: rank, is_selected: rank != null,
+  });
+  const historical = row("former", 2024, 1);
+  const ranked = row("peer", 2025, 1);
+  const newer = row("peer", 2026);
+  const otherIndustry = row("other", 2025, 1, "two");
+  const otherNewer = row("other", 2026, null, "two");
+  const rows = [historical, ranked, newer, row("former", 2026), row("watchlist", 2026),
+    row("peer", 2024), row("peer", 2026, null, "changed"), otherIndustry, otherNewer];
+  assert.deepEqual(rankedPeerRows(rows), [historical, ranked, newer, otherIndustry, otherNewer]);
+  const newRanking = row("replacement", 2026, 1);
+  assert.deepEqual(rankedPeerRows([...rows, newRanking]), [historical, ranked, otherIndustry, otherNewer, newRanking]);
+  assert.deepEqual(rankedPeerRows([row("watchlist", 2026)]), []);
 });
 
 test("coverage and opening peers reflect the loaded observations", () => {

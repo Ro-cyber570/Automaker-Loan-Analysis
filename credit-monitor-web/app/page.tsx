@@ -65,6 +65,7 @@ import {
   featuredPeers,
   coverageUpperFence,
   reportingCoverage,
+  rankedPeerRows,
   industryName,
   largestMetricBasis,
   liquidityChanges,
@@ -274,6 +275,16 @@ export default function Home() {
       if (!response.ok) throw Error(result.error || "Unable to read data.");
       result.rows = normalizeRows(result.rows);
       setData(result);
+      if (requested) {
+        const loadedYears = result.rows.filter((row: Row) =>
+          row.fiscal_year >= Number(requested.start_year) && row.fiscal_year <= Number(requested.end_year)
+        ).map((row: Row) => row.fiscal_year);
+        if (loadedYears.length) {
+          setStart((previous) => previous == null ? null : Math.min(previous, ...loadedYears));
+          setEnd((previous) => previous == null ? null : Math.max(previous, ...loadedYears));
+          setXRange(null);
+        }
+      }
       if ((requested?.ciks || requested?.cik) && Number.isInteger(Number(requested.start_year)) && Number.isInteger(Number(requested.end_year))) {
         const summaries = String(requested.ciks || requested.cik).split(",").map((cik) => {
           const company = result.rows.find((row: Row) => row.cik === cik);
@@ -559,7 +570,8 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [activeJob]);
   const all = data?.rows ?? emptyRows;
-  const hasRankedPeers = all.some((row) => row.revenue_rank != null && row.is_selected !== false);
+  const peerRows = useMemo(() => new Set(rankedPeerRows(all)), [all]);
+  const hasRankedPeers = peerRows.size > 0;
   const companyScope = selectedScope ?? (hasRankedPeers ? "peers" : "all");
   const secSectorMap = useMemo(
     () => Object.fromEntries(secSectors.map((s) => [s.sic, s.title])),
@@ -581,14 +593,14 @@ export default function Home() {
   const selectCompanyRows = useCallback((observations: Row[]) => observations.filter(
     (r) =>
       (companyScope !== "watchlist" || selected.includes(r.cik)) &&
-      (companyScope !== "peers" || (r.revenue_rank != null && r.is_selected !== false)) &&
+      (companyScope !== "peers" || peerRows.has(r)) &&
       (industrySics === null || industrySics.includes(r.sic))
-  ), [companyScope, selected, industrySics]);
+  ), [companyScope, selected, industrySics, peerRows]);
   const years = useMemo(
     () => [...new Set(selectCompanyRows(all).map((r) => r.fiscal_year))].sort((a, b) => a - b),
     [all, selectCompanyRows]
   );
-  useEffect(() => { setStart(null); setEnd(null); }, [selectCompanyRows]);
+  useEffect(() => { setStart(null); setEnd(null); }, [companyScope, selected, industrySics]);
   const rangeCompanies = useMemo(() => companies(selectCompanyRows(all)), [all, selectCompanyRows]);
   const start = startYear ?? years[0] ?? 0;
   const end = endYear ?? years.at(-1) ?? 0;
