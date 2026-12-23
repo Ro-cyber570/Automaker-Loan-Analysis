@@ -12,6 +12,8 @@ type CompanySummary = {
   affected_metrics: string[];
   total_issues: number;
   resolved_count: number;
+  recovered_count?: number;
+  confirmed_count?: number;
   partial_count: number;
   pending_count: number;
   waiting_count: number;
@@ -125,6 +127,38 @@ const toNum = (v: number | string | null | undefined): number | null => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
+
+function formatReadableExplanation(ex: CompanyExceptionItem): string {
+  const corrected = toNum(ex.verified_value_usd_m);
+  const metricLabel = METRIC_LABELS[ex.metric] || ex.metric;
+  const trace = (ex.calculation_trace || {}) as Record<string, unknown>;
+  const basis = ex.reconciliation_basis || "";
+
+  if (corrected !== null) {
+    const valTxt = money(corrected);
+    if (basis === "segment_partition_debt") {
+      return `${metricLabel} is ${valTxt} (USD millions), calculated as the sum of reported industrial and captive-finance current debt segments and reconciled to the SEC balance sheet.`;
+    }
+    if (basis === "consolidated_current_debt") {
+      return `${metricLabel} is ${valTxt} (USD millions), confirmed directly from the consolidated SEC balance sheet.`;
+    }
+    if (basis === "additive_current_debt" || basis === "balance_sheet_reconciled_debt") {
+      return `${metricLabel} is ${valTxt} (USD millions), summed from non-overlapping current debt components and reconciled to total current liabilities on the SEC balance sheet.`;
+    }
+    if (basis === "zero_debt_reconciled") {
+      return `${metricLabel} is $0M (USD millions), confirmed as explicit zero current debt on the SEC balance sheet.`;
+    }
+    if (basis === "capex_ppe" || basis === "ppe_machinery_equipment_conditional") {
+      return `${metricLabel} is ${valTxt} (USD millions), verified from consolidated property, plant, and equipment cash outflows on the SEC statement of cash flows.`;
+    }
+  }
+  const raw = (ex.explanation || "").trim();
+  if (raw && !raw.includes("[") && !raw.includes("us-gaap")) return raw;
+  if (trace && typeof trace.basis === "string") {
+    return `${metricLabel} evaluated under SEC ${trace.basis.replace(/_/g, " ")} disclosure.`;
+  }
+  return raw || "Pending SEC disclosure review.";
+}
 
 export function InvestigationsPanel() {
   const [companyFilter, setCompanyFilter] = useState("");
@@ -397,7 +431,14 @@ export function InvestigationsPanel() {
                         .join(", ")}
                     </td>
                     <td align="right">{c.total_issues}</td>
-                    <td align="right">{c.resolved_count}</td>
+                    <td align="right">
+                      {c.resolved_count}
+                      {(c.confirmed_count ?? 0) > 0 && (
+                        <div className="muted" style={{ fontSize: "0.75rem" }}>
+                          {c.recovered_count ?? 0} new · {c.confirmed_count} confirmed
+                        </div>
+                      )}
+                    </td>
                     <td align="right">{c.partial_count}</td>
                     <td align="right">{c.pending_count}</td>
                   </tr>
@@ -516,14 +557,14 @@ export function InvestigationsPanel() {
                       <div style={{ marginTop: "0.55rem", display: "flex", gap: "1.25rem", flexWrap: "wrap" }}>
                         <span>Original: <strong>{money(original)}</strong></span>
                         <span>Corrected: <strong>{money(corrected)}</strong></span>
-                        {ex.reconciliation_basis && (
-                          <span className="muted">Method: {ex.reconciliation_basis}</span>
+                        {original !== null && corrected !== null && original === corrected && (
+                          <span className="muted">(Confirmed existing value)</span>
                         )}
                       </div>
 
-                      {ex.explanation && (
-                        <p style={{ marginTop: "0.5rem", marginBottom: "0.4rem" }}>{ex.explanation}</p>
-                      )}
+                      <p style={{ marginTop: "0.5rem", marginBottom: "0.4rem" }}>
+                        {formatReadableExplanation(ex)}
+                      </p>
 
                       {ex.partial_resolution && (
                         <div

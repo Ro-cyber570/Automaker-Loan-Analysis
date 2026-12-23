@@ -44,7 +44,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install worker dependencies
-        run: python -m pip install 'psycopg[binary]==3.2.13' dagster pydantic
+        run: python -m pip install -r requirements.txt
       - name: Run investigation worker (staging)
         env:
           INVESTIGATION_DB_URL: ${{ secrets.TEST_POSTGRES_URL }}
@@ -78,7 +78,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install worker dependencies
-        run: python -m pip install 'psycopg[binary]==3.2.13' dagster pydantic
+        run: python -m pip install -r requirements.txt
       - name: Run investigation worker (production)
         env:
           INVESTIGATION_DB_URL: ${{ secrets.NEON_DATABASE_URL }}

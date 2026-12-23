@@ -40,6 +40,8 @@ SETTINGS = {"sic_codes": {"3711"}, "start_year": 2025, "end_year": 2026}
 
 
 def _load_ford_record(folder: Path, adsh: str) -> dict:
+    if not folder.exists():
+        raise unittest.SkipTest(f"Local SEC fixture not available in CI: {folder}")
     for rec in sf.read_quarter(folder, SETTINGS):
         if rec["adsh"] == adsh:
             return rec
@@ -665,6 +667,8 @@ class FootnoteDisclosureExtractionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         raw_2026_q1 = REPO_ROOT / "Raw_SEC" / "2026q1"
+        if not raw_2026_q1.exists():
+            raise unittest.SkipTest("Local Raw_SEC/2026q1 fixture not available in CI")
         cls.records = {}
         if raw_2026_q1.exists():
             wanted = {"0001193125-26-057025", "0001534504-26-000010", "0001534701-26-000006"}
@@ -774,6 +778,8 @@ class VerificationRegistryAndPartialResolutionTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ford_2026_q1 = _load_ford_record(FORD_2026_Q1_DIR, "0000037996-26-000086")
         raw_2026_q1 = REPO_ROOT / "Raw_SEC" / "2026q1"
+        if not raw_2026_q1.exists():
+            raise unittest.SkipTest("Local Raw_SEC/2026q1 fixture not available in CI")
         cls.records = {}
         if raw_2026_q1.exists():
             wanted = {"0001193125-26-057025", "0001534504-26-000010"}
@@ -959,6 +965,8 @@ class VerificationRegistryAndPartialResolutionTests(unittest.TestCase):
 
     def test_perspective_cumberland_rigel_and_negative_controls(self):
         raw_q1 = REPO_ROOT / "Raw_SEC" / "2026q1"
+        if not raw_q1.exists():
+            self.skipTest("Local Raw_SEC/2026q1 fixture not available in CI")
         recs = {
             r["adsh"]: r
             for r in sf.read_quarter(raw_q1, {"sic_codes": {"2834"}, "start_year": 2025, "end_year": 2025})
@@ -1004,6 +1012,8 @@ class VerificationRegistryAndPartialResolutionTests(unittest.TestCase):
 
     def test_payments_to_acquire_machinery_conditional_capex_and_negative_controls(self):
         raw_q1 = REPO_ROOT / "Raw_SEC" / "2026q1"
+        if not raw_q1.exists():
+            self.skipTest("Local Raw_SEC/2026q1 fixture not available in CI")
         recs = {
             r["adsh"]: r
             for r in sf.read_quarter(raw_q1, {"sic_codes": {"2834"}, "start_year": 2025, "end_year": 2025})

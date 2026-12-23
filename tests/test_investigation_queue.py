@@ -37,6 +37,9 @@ from test_exception_workflow import PGliteConnection
 
 class InvestigationQueueTests(unittest.TestCase):
     def setUp(self):
+        pg_bridge = REPO_ROOT / "FilingSignal-Debug-8fe1ad7" / "phase4" / "pg_bridge.mjs"
+        if not pg_bridge.exists():
+            self.skipTest("Local PGlite bridge not available in CI")
         self._tmp = tempfile.TemporaryDirectory()
         self.db_dir = Path(self._tmp.name) / "pgdata"
         self.conn = PGliteConnection(str(self.db_dir))

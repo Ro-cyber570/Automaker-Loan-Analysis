@@ -223,7 +223,9 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
           COALESCE(c.industry, '') AS industry,
           q.field AS metric,
           q.period_end,
-          'recovery_queue'::text AS bucket_status
+          'recovery_queue'::text AS bucket_status,
+          NULL::numeric AS original_value_usd_m,
+          NULL::numeric AS verified_value_usd_m
         FROM public.sector_audit_queue q
         JOIN public.company_quarterly_facts c
           ON c.cik = q.cik AND c.accession = q.accession AND c.period_end = q.period_end
@@ -244,7 +246,8 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
     : `
       recovery_open AS (
         SELECT NULL::text AS cik, NULL::text AS company, NULL::text AS sic, NULL::text AS industry,
-               NULL::text AS metric, NULL::date AS period_end, NULL::text AS bucket_status
+               NULL::text AS metric, NULL::date AS period_end, NULL::text AS bucket_status,
+               NULL::numeric AS original_value_usd_m, NULL::numeric AS verified_value_usd_m
         WHERE false
       ),`;
 
@@ -283,9 +286,22 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
         COALESCE(m.industry, '') AS industry,
         e.metric,
         e.period_end,
-        e.investigation_status AS bucket_status
+        e.investigation_status AS bucket_status,
+        CASE
+          WHEN e.metric = 'current_debt_usd_m' THEN q.current_debt_usd_m
+          WHEN e.metric = 'capex_ytd_usd_m' THEN q.capex_ytd_usd_m
+          ELSE NULL
+        END AS original_value_usd_m,
+        r.verified_value_usd_m
       FROM public.exceptions e
       LEFT JOIN company_meta m ON m.cik = e.cik
+      LEFT JOIN public.company_quarterly_facts q
+        ON q.cik = e.cik AND q.fiscal_year = e.fiscal_year AND q.fiscal_quarter = e.fiscal_quarter
+      LEFT JOIN LATERAL (
+        SELECT verified_value_usd_m FROM public.resolutions res
+         WHERE res.exception_id = e.id AND res.approval_status = 'approved'
+         ORDER BY res.id DESC LIMIT 1
+      ) r ON true
       WHERE e.investigation_status <> 'superseded'
     ),
     ${recoveryCte}
@@ -303,6 +319,15 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
         ARRAY_AGG(DISTINCT c.metric ORDER BY c.metric) AS affected_metrics,
         COUNT(*)::int AS total_issues,
         COUNT(*) FILTER (WHERE c.bucket_status = 'approved')::int AS resolved_count,
+        COUNT(*) FILTER (
+          WHERE c.bucket_status = 'approved'
+            AND (c.original_value_usd_m IS NULL OR c.verified_value_usd_m IS DISTINCT FROM c.original_value_usd_m)
+        )::int AS recovered_count,
+        COUNT(*) FILTER (
+          WHERE c.bucket_status = 'approved'
+            AND c.original_value_usd_m IS NOT NULL
+            AND c.verified_value_usd_m = c.original_value_usd_m
+        )::int AS confirmed_count,
         COUNT(*) FILTER (WHERE c.bucket_status = 'partial_resolution')::int AS partial_count,
         COUNT(*) FILTER (WHERE c.bucket_status IN ('open', 'in_progress', 'waiting_for_ai_capacity', 'awaiting_approval', 'abstained', 'recovery_queue'))::int AS pending_count,
         COUNT(*) FILTER (WHERE c.bucket_status = 'waiting_for_ai_capacity')::int AS waiting_count,

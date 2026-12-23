@@ -103,6 +103,8 @@ class PGliteConnection:
 
 class ExceptionWorkflowPostgresTests(unittest.TestCase):
     def setUp(self):
+        if not PG_BRIDGE.exists():
+            self.skipTest("Local PGlite bridge not available in CI")
         self._tmp = tempfile.TemporaryDirectory()
         self.db_dir = Path(self._tmp.name) / "pgdata"
         self.conn = PGliteConnection(str(self.db_dir))

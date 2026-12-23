@@ -24,6 +24,8 @@ FORD_FSDS_DIR = REPO_ROOT / "FilingSignal-Debug-8fe1ad7" / "sector-march-reconst
 
 class DagsterInvestigationTests(unittest.TestCase):
     def test_ford_2026_q1_resolves_deterministically_and_skips_ai(self):
+        if not FORD_FSDS_DIR.exists():
+            self.skipTest("Local FSDS fixture not available in CI")
         with tempfile.TemporaryDirectory() as tmp:
             res = investigate_exception_job.execute_in_process(
                 run_config={
