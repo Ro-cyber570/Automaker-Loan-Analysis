@@ -133,6 +133,28 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
                 "report": "1",
                 "line": str(len(lines) + 1),
             })
+    scoped_facts: dict[str, list[str]] = {}
+    try:
+        tb = SecFilingToolbox(cik=norm_cik, accession=accession, period_end=period_end, evidence={}, source_ref="sec_edgar")
+        for df in tb.extract_disclosure_facts(limit=500):
+            if df.extraction_method != "xbrl_tagged" or not df.dimensions or df.value is None or df.unit != "USD":
+                continue
+            if not df.period.endswith(period_end):
+                continue
+            qtrs = 0 if ".." not in df.period else 1
+            skey = f"{df.concept}|us-gaap/2025|{qtrs}|{df.dimensions}"
+            scoped_facts.setdefault(skey, []).append(str(df.value))
+            if not any(l["tag"] == df.concept for l in lines):
+                lines.append({
+                    "stmt": "BS" if qtrs == 0 else "IS",
+                    "tag": df.concept,
+                    "version": "us-gaap/2025",
+                    "plabel": df.row_label or df.concept,
+                    "report": "1",
+                    "line": str(len(lines) + 1),
+                })
+    except Exception:
+        pass
     return {
         "cik": norm_cik,
         "adsh": accession,
@@ -140,7 +162,7 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
         "name": payload.get("entityName") or f"CIK {norm_cik}",
         "lines": lines,
         "facts": facts,
-        "scoped_facts": {},
+        "scoped_facts": scoped_facts,
     }
 
 
