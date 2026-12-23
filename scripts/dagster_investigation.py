@@ -30,6 +30,7 @@ from ai_investigation_prototype import (
     InvestigationProposal,
     SecFilingToolbox,
     _load_sec_user_agent,
+    _parse_xbrl_instance_facts,
     build_deterministic_partial_resolution,
     build_evidence_from_record,
     investigate_with_tools,
@@ -134,25 +135,57 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
                 "line": str(len(lines) + 1),
             })
     scoped_facts: dict[str, list[str]] = {}
+    debt_components: dict[str, dict[str, list[str]]] = {}
     try:
-        tb = SecFilingToolbox(cik=norm_cik, accession=accession, period_end=period_end, evidence={}, source_ref="sec_edgar")
-        for df in tb.extract_disclosure_facts(limit=500):
-            if df.extraction_method != "xbrl_tagged" or not df.dimensions or df.value is None or df.unit != "USD":
-                continue
-            if not df.period.endswith(period_end):
-                continue
-            qtrs = 0 if ".." not in df.period else 1
-            skey = f"{df.concept}|us-gaap/2025|{qtrs}|{df.dimensions}"
-            scoped_facts.setdefault(skey, []).append(str(df.value))
-            if not any(l["tag"] == df.concept for l in lines):
-                lines.append({
-                    "stmt": "BS" if qtrs == 0 else "IS",
-                    "tag": df.concept,
-                    "version": "us-gaap/2025",
-                    "plabel": df.row_label or df.concept,
-                    "report": "1",
-                    "line": str(len(lines) + 1),
-                })
+        import re
+        base_rec = {
+            "cik": norm_cik,
+            "adsh": accession,
+            "period": period_end.replace("-", ""),
+            "name": payload.get("entityName") or f"CIK {norm_cik}",
+            "lines": lines,
+            "facts": facts,
+            "scoped_facts": {},
+        }
+        tb = SecFilingToolbox(record=base_rec, metric="current_debt_usd_m", quarter=1, source_ref="sec_edgar")
+        idx_json = json.loads(tb._fetch_text("index.json"))
+        htm_xml_name = next(
+            (item["name"] for item in idx_json.get("directory", {}).get("item", []) if str(item.get("name", "")).endswith("_htm.xml")),
+            "",
+        )
+        if htm_xml_name:
+            xml_text = tb._fetch_text(htm_xml_name)
+            for df in _parse_xbrl_instance_facts(xml_text, accession, norm_cik, "sec_edgar", htm_xml_name):
+                if not df.dimensions or df.value is None or df.unit != "USD":
+                    continue
+                if not df.period.endswith(period_end):
+                    continue
+                qtrs = 0 if ".." not in df.period else 1
+                m_seg = re.fullmatch(r"StatementBusinessSegmentsAxis=([A-Za-z0-9_]+)Member;", df.dimensions)
+                dkey = (
+                    f"BusinessSegments={m_seg.group(1)};ConsolidationItems=OperatingSegments;"
+                    if m_seg
+                    else df.dimensions
+                )
+                skey = f"{df.concept}|us-gaap/2025|{qtrs}|{dkey}"
+                vals = scoped_facts.setdefault(skey, [])
+                if str(df.value) not in vals:
+                    vals.append(str(df.value))
+                if df.concept == "DebtCurrent" and qtrs == 0:
+                    dc_vals = debt_components.setdefault("us-gaap/2025", {}).setdefault(dkey, [])
+                    if str(df.value) not in dc_vals:
+                        dc_vals.append(str(df.value))
+                if not any(l["tag"] == df.concept for l in lines) and (
+                    f"{df.concept}|us-gaap/2025|{qtrs}" in facts or df.concept == "DebtCurrent"
+                ):
+                    lines.append({
+                        "stmt": "BS" if qtrs == 0 else "IS",
+                        "tag": df.concept,
+                        "version": "us-gaap/2025",
+                        "plabel": df.row_label or df.concept,
+                        "report": "1",
+                        "line": str(len(lines) + 1),
+                    })
     except Exception:
         pass
     return {
@@ -163,6 +196,7 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
         "lines": lines,
         "facts": facts,
         "scoped_facts": scoped_facts,
+        "debt_components": debt_components,
     }
 
 
