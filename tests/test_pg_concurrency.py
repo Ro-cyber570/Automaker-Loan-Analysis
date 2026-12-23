@@ -222,27 +222,64 @@ class MultiSessionPostgresConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
 
     def test_concurrent_rate_limit_cooldown_is_monotonic(self):
-        barrier = threading.Barrier(2)
+        provider = f"groq_test_{uuid.uuid4().hex[:8]}"
 
-        def set_cooldown(seconds: int, reason: str):
+        def run_race(pair: list[tuple[int, str]]):
+            barrier = threading.Barrier(2)
+            errors = []
+            results = []
+
+            def set_cooldown(seconds: int, reason: str):
+                try:
+                    with psycopg.connect(TEST_POSTGRES_URL) as conn:
+                        barrier.wait(timeout=20)
+                        results.append(
+                            record_api_rate_limit_cooldown(
+                                conn, provider=provider, retry_after_seconds=seconds, reason=reason
+                            )
+                        )
+                except Exception as exc:  # pragma: no cover
+                    errors.append(repr(exc))
+
+            threads = [threading.Thread(target=set_cooldown, args=item) for item in pair]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+
+        try:
+            # 1. Simultaneous first-time inserts (row does not exist yet)
+            run_race([(120, "long_tpm_wait"), (5, "short_wait")])
             with psycopg.connect(TEST_POSTGRES_URL) as conn:
-                barrier.wait(timeout=10)
-                record_api_rate_limit_cooldown(conn, provider="groq_test_concurrency", retry_after_seconds=seconds, reason=reason)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT EXTRACT(EPOCH FROM (cooldown_until - now())), reason FROM public.api_rate_limits WHERE provider = %s",
+                        (provider,),
+                    )
+                    row = cur.fetchone()
+                    self.assertIsNotNone(row)
+                    self.assertGreater(float(row[0]), 60.0)
+                    self.assertEqual(row[1], "long_tpm_wait")
 
-        t1 = threading.Thread(target=set_cooldown, args=(120, "long_tpm_wait"))
-        t2 = threading.Thread(target=set_cooldown, args=(5, "short_wait"))
-        t1.start(); t2.start()
-        t1.join(timeout=15); t2.join(timeout=15)
-
-        with psycopg.connect(TEST_POSTGRES_URL) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT EXTRACT(EPOCH FROM (cooldown_until - now())) FROM public.api_rate_limits WHERE provider = 'groq_test_concurrency'"
-                )
-                remaining = float(cur.fetchone()[0])
-                cur.execute("DELETE FROM public.api_rate_limits WHERE provider = 'groq_test_concurrency'")
-            conn.commit()
-        self.assertGreater(remaining, 60.0)
+            # 2. Simultaneous existing-row updates (monotonic extension & reason preservation)
+            run_race([(10, "shorter_wait"), (240, "extended_tpm_wait")])
+            with psycopg.connect(TEST_POSTGRES_URL) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT EXTRACT(EPOCH FROM (cooldown_until - now())), reason FROM public.api_rate_limits WHERE provider = %s",
+                        (provider,),
+                    )
+                    row = cur.fetchone()
+                    self.assertIsNotNone(row)
+                    self.assertGreater(float(row[0]), 180.0)
+                    self.assertEqual(row[1], "extended_tpm_wait")
+        finally:
+            with psycopg.connect(TEST_POSTGRES_URL) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM public.api_rate_limits WHERE provider = %s", (provider,))
+                conn.commit()
 
 
 if __name__ == "__main__":

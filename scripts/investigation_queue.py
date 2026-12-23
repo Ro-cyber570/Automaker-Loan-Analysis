@@ -473,20 +473,29 @@ def record_api_rate_limit_cooldown(
                 VALUES (%s, now() + make_interval(secs => %s), %s, now())
                 ON CONFLICT (provider) DO UPDATE
                   SET cooldown_until = GREATEST(public.api_rate_limits.cooldown_until, EXCLUDED.cooldown_until),
-                      reason = EXCLUDED.reason,
+                      reason = CASE
+                        WHEN EXCLUDED.cooldown_until >= public.api_rate_limits.cooldown_until THEN EXCLUDED.reason
+                        ELSE public.api_rate_limits.reason
+                      END,
                       updated_at = now()
                 RETURNING provider,
                           cooldown_until::text,
+                          reason,
                           GREATEST(0, EXTRACT(EPOCH FROM (cooldown_until - now())))::float
                 """,
                 (provider, secs, reason),
             )
-            prov, until_txt, remaining = cur.fetchone()
+            prov, until_txt, winning_reason, remaining = cur.fetchone()
             cur.execute("COMMIT")
         except Exception:
             cur.execute("ROLLBACK")
             raise
-    return {"provider": prov, "cooldown_until": until_txt, "remaining_seconds": float(remaining)}
+    return {
+        "provider": prov,
+        "cooldown_until": until_txt,
+        "reason": winning_reason,
+        "remaining_seconds": float(remaining),
+    }
 
 
 def defer_investigation_job_for_rate_limit(
@@ -527,7 +536,10 @@ def defer_investigation_job_for_rate_limit(
                 VALUES (%s, now() + make_interval(secs => %s), %s, now())
                 ON CONFLICT (provider) DO UPDATE
                   SET cooldown_until = GREATEST(public.api_rate_limits.cooldown_until, EXCLUDED.cooldown_until),
-                      reason = EXCLUDED.reason,
+                      reason = CASE
+                        WHEN EXCLUDED.cooldown_until >= public.api_rate_limits.cooldown_until THEN EXCLUDED.reason
+                        ELSE public.api_rate_limits.reason
+                      END,
                       updated_at = now()
                 RETURNING cooldown_until::text
                 """,
