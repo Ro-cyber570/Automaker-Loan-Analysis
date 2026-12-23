@@ -811,10 +811,26 @@ def select_evidence_within_budget(
 class GroqHttpError(RuntimeError):
     """HTTP error from Groq API carrying status code and optional retry-after seconds."""
 
-    def __init__(self, status_code: int, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        retry_after: float | None = None,
+        oversized: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
+        self.oversized = oversized
+
+
+def _is_oversized_429(detail: str) -> bool:
+    """Return True when a 429 error indicates a single request exceeded the provider TPM/ITPM limit."""
+    m = re.search(r"Limit\s+(\d+)\D+Used\s+(\d+)\D+Requested\s+(\d+)", detail, flags=re.IGNORECASE)
+    if not m:
+        return False
+    limit_val, _used_val, req_val = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return limit_val > 0 and req_val > limit_val
 
 
 def _parse_duration_seconds(raw: str) -> float | None:
@@ -927,6 +943,9 @@ def _post_groq_chat(
             if err.code == 413:
                 raise GroqHttpError(413, f"Groq HTTP 413: {detail}") from err
             if err.code == 429:
+                oversized = _is_oversized_429(detail)
+                if oversized:
+                    raise GroqHttpError(429, f"Groq HTTP 429 (oversized request): {detail}", oversized=True) from err
                 reset_delay = _parse_retry_delay(err, detail)
                 delay = reset_delay if reset_delay is not None else 2.0 * (attempt + 1)
                 capped = min(delay, max_retry_wait)
@@ -955,12 +974,12 @@ def _post_with_413_reduction(
     max_retries: int = 3,
     max_reductions: int = 3,
 ) -> dict[str, Any]:
-    """Retry HTTP 413 by progressively reducing payload context before each retry."""
+    """Retry HTTP 413 or oversized 429 by progressively reducing payload context before each retry."""
     for level in range(max_reductions + 1):
         try:
             return _post_groq_chat(build_payload(level), api_key, max_retries=max_retries)
         except GroqHttpError as err:
-            if err.status_code == 413 and level < max_reductions:
+            if (err.status_code == 413 or (err.status_code == 429 and err.oversized)) and level < max_reductions:
                 continue
             raise
     raise RuntimeError("Groq request failed after 413 context reduction")
@@ -1654,6 +1673,7 @@ def investigate_with_tools(
     api_max_retries: int = 3,
     tool_token_budget: int | None = None,
     prompt_token_budget: int | None = None,
+    pre_fetch: bool = False,
 ) -> GroqInvestigationOutcome:
     """Run bounded read-only tool loop with token budgets and 413/429 safeguards, then final structured-output + verify_proposal."""
     if toolbox.accession != accession or toolbox.period_end != period_end:
@@ -1695,6 +1715,26 @@ def investigate_with_tools(
     prompt_tok = comp_tok = total_tok = 0
     tool_trace: list[dict[str, Any]] = []
     gathered_evidence: list[dict[str, Any]] = []
+
+    if pre_fetch:
+        half_budget = max(400, t_budget // 2)
+        toolbox.tool_token_budget = half_budget
+        toolbox.tool_tokens_used = 0
+        fact_query = "debt" if metric == "current_debt_usd_m" else "capex"
+        pre_facts = toolbox.get_financial_facts(fact_query)
+        gathered_evidence.append(pre_facts)
+        tool_trace.append({"tool": "prefetch:get_financial_facts", "args": {"concept_filter": fact_query}})
+
+        toolbox.tool_token_budget = half_budget
+        toolbox.tool_tokens_used = 0
+        disc_query = "debt borrowings maturity" if metric == "current_debt_usd_m" else "capital expenditures property equipment"
+        try:
+            pre_disc = toolbox.search_filing_disclosures(disc_query)
+            gathered_evidence.append(pre_disc)
+            tool_trace.append({"tool": "prefetch:search_filing_disclosures", "args": {"query": disc_query}})
+        except Exception:
+            pass
+        toolbox.tool_token_budget = t_budget
 
     for _ in range(max_tool_iters):
         def _build_loop_payload(level: int) -> dict[str, Any]:
@@ -1787,6 +1827,7 @@ def investigate_with_tools(
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
             prompt_tokens=prompt_tok, completion_tokens=comp_tok, total_tokens=total_tok,
             error=str(exc),
+            retry_after=getattr(exc, "retry_after", None),
         )
 
     f_usage = final_raw.get("usage", {})

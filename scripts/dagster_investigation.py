@@ -304,8 +304,11 @@ def call_ai_investigation(context: OpExecutionContext, unresolved_ctx: dict[str,
         metric=target["metric"],
         toolbox=toolbox,
         quarter=target["quarter"],
-        max_tool_iters=3,
+        max_tool_iters=0,
         api_max_retries=1,
+        tool_token_budget=2000,
+        prompt_token_budget=2800,
+        pre_fetch=True,
     )
     if out.error:
         if out.retry_after is not None or "HTTP 429" in out.error:

@@ -1043,6 +1043,23 @@ class VerificationRegistryAndPartialResolutionTests(unittest.TestCase):
         }
         self.assertIsNone(sf.resolve_capex_ytd(neg_music, 4)[0])
 
+    def test_429_distinguishes_oversized_request_from_quota_exhaustion(self):
+        from ai_investigation_prototype import GroqHttpError, _is_oversized_429, _post_with_413_reduction
+        self.assertTrue(_is_oversized_429("Limit 7000, Used 0, Requested 8500"))
+        self.assertFalse(_is_oversized_429("Limit 7000, Used 4941, Requested 5375"))
+
+        levels_seen = []
+        def fake_post(payload, api_key, max_retries=3):
+            levels_seen.append(payload["level"])
+            if payload["level"] == 0:
+                raise GroqHttpError(429, "oversized", oversized=True)
+            return {"ok": True}
+
+        with patch("ai_investigation_prototype._post_groq_chat", side_effect=fake_post):
+            res = _post_with_413_reduction(lambda lvl: {"level": lvl}, "k", max_retries=1)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(levels_seen, [0, 1])
+
 
 if __name__ == "__main__":
     unittest.main()
