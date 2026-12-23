@@ -26,8 +26,10 @@ from investigation_queue import (
     fail_investigation_job,
     get_api_rate_limit_cooldown,
     heartbeat_investigation_job,
+    import_recovery_queue_tickets,
     record_api_rate_limit_cooldown,
     run_claimed_job_with_dagster,
+    run_company_grouped_investigations,
 )
 from investigation_worker import run_worker_once
 from test_exception_workflow import PGliteConnection
@@ -280,6 +282,45 @@ class InvestigationQueueTests(unittest.TestCase):
         self.assertEqual(r_resumed["job_id"], j_ai["job_id"])
         self.assertEqual(r_resumed["job_status"], "succeeded")
         self.assertEqual(r_resumed["approval_status"], "partial_unverified")
+
+    def test_recovery_ticket_import_and_company_grouped_investigations(self):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.sector_audit_queue (
+                  id bigserial PRIMARY KEY,
+                  cik text NOT NULL,
+                  company text NOT NULL,
+                  accession text NOT NULL,
+                  period_end date NOT NULL,
+                  field text NOT NULL,
+                  filing_url text NOT NULL,
+                  review text NOT NULL,
+                  next_step text NOT NULL,
+                  loaded_at timestamptz NOT NULL DEFAULT now()
+                );
+                INSERT INTO public.company_quarterly_facts (
+                  cik, company, sic, industry, fiscal_year, fiscal_quarter, period_end,
+                  accession, filing_date, filing_url, current_debt_usd_m, data_status, source_run_id
+                ) VALUES (
+                  '0000037996', 'FORD MOTOR CO', '3711', 'Automakers', 2026, 1, '2026-03-31',
+                  '0000037996-26-000086', '2026-04-30', 'https://www.sec.gov/f', NULL, 'review', 100
+                );
+                INSERT INTO public.sector_audit_queue (cik, company, accession, period_end, field, filing_url, review, next_step)
+                VALUES ('0000037996', 'FORD MOTOR CO', '0000037996-26-000086', '2026-03-31', 'current_debt_usd_m', 'https://www.sec.gov/f', 'current debt mapping requires review (companyfacts lacks presentation linkbase)', 'inspect');
+                """
+            )
+        imp = import_recovery_queue_tickets(self.conn, cik="0000037996")
+        self.assertEqual(imp["imported"], 1)
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM public.investigation_jobs")
+            self.assertEqual(cur.fetchone()[0], 0)
+
+        grouped = run_company_grouped_investigations(self.conn, cik="0000037996", fsds_dir=str(FORD_FSDS_DIR))
+        self.assertEqual(grouped["groups"], 1)
+        self.assertEqual(grouped["ai_calls_used"], 0)
+        self.assertEqual(grouped["outcomes"][0]["approval_status"], "approved")
+        self.assertEqual(str(grouped["outcomes"][0]["value_usd_m"]), "50791")
 
 
 if __name__ == "__main__":

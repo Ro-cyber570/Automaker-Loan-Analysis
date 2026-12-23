@@ -148,6 +148,203 @@ def enqueue_recovery_queue_exceptions(
     return results
 
 
+def import_recovery_queue_tickets(
+    conn: Any,
+    *,
+    cik: str | None = None,
+    fields: tuple[str, ...] = ("current_debt_usd_m", "capex_ytd_usd_m"),
+    limit: int = 200,
+    actor: str = "recovery_queue_sync",
+) -> dict[str, Any]:
+    """Import genuine unresolved recovery-queue entries as open exception tickets without creating jobs."""
+    norm_cik = cik.zfill(10) if cik else None
+    with conn.cursor() as cur:
+        cur.execute("BEGIN")
+        try:
+            cik_filter = "AND q.cik = %s" if norm_cik else ""
+            params: list[Any] = [list(fields)]
+            if norm_cik:
+                params.append(norm_cik)
+            params.append(max(1, min(500, int(limit))))
+            cur.execute(
+                f"""
+                WITH candidates AS (
+                  SELECT DISTINCT ON (q.cik, q.accession, q.period_end, q.field)
+                         q.cik, q.accession, c.fiscal_year, c.fiscal_quarter,
+                         q.period_end, q.field AS metric, c.source_run_id
+                    FROM public.sector_audit_queue q
+                    JOIN public.company_quarterly_facts c
+                      ON c.cik = q.cik AND c.accession = q.accession AND c.period_end = q.period_end
+                   WHERE q.field = ANY(%s)
+                     AND c.source_run_id IS NOT NULL
+                     AND (
+                       (q.field = 'current_debt_usd_m' AND c.current_debt_usd_m IS NULL)
+                       OR (q.field = 'capex_ytd_usd_m' AND c.capex_ytd_usd_m IS NULL)
+                       OR c.data_status = 'review'
+                     )
+                     {cik_filter}
+                   ORDER BY q.cik, q.accession, q.period_end DESC, q.field, q.loaded_at DESC
+                   LIMIT %s
+                )
+                INSERT INTO public.exceptions (
+                  cik, accession, fiscal_year, fiscal_quarter, period_end, metric, scope, source_run_id, investigation_status
+                )
+                SELECT cik, accession, fiscal_year, fiscal_quarter, period_end, metric, 'consolidated', source_run_id, 'open'
+                  FROM candidates
+                ON CONFLICT (cik, accession, period_end, metric, scope) DO NOTHING
+                RETURNING id
+                """,
+                params,
+            )
+            ids = [r[0] for r in cur.fetchall()]
+            for exc_id in ids:
+                cur.execute(
+                    """
+                    INSERT INTO public.audit_history (exception_id, event_type, actor, payload)
+                    VALUES (%s, 'recovery_ticket_imported', %s, '{}'::jsonb)
+                    """,
+                    (exc_id, actor),
+                )
+            cur.execute("COMMIT")
+        except Exception:
+            cur.execute("ROLLBACK")
+            raise
+    return {"imported": len(ids), "exception_ids": ids}
+
+
+def group_company_exceptions(items: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Group a company's exceptions by (metric, underlying_cause)."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in items:
+        metric = item["metric"]
+        review = (item.get("review") or "").lower()
+        if "presentation linkbase" in review or "companyfacts" in review:
+            cause = "missing_presentation_context"
+        elif "no verified consolidated total" in review:
+            cause = "unmapped_or_segmented_debt"
+        elif "capital spending" in review or metric == "capex_ytd_usd_m":
+            cause = "missing_or_unmapped_capex"
+        else:
+            cause = "general_review"
+        groups.setdefault((metric, cause), []).append(item)
+    return groups
+
+
+def run_company_grouped_investigations(
+    conn: Any,
+    *,
+    cik: str,
+    fsds_dir: str = "",
+    record_json_by_accession: dict[str, str] | None = None,
+    mock_ai_response_json: str = "",
+    max_jobs: int = 10,
+    max_ai_calls: int = 2,
+) -> dict[str, Any]:
+    """Investigate a company's exceptions in metric/cause groups, avoiding redundant AI calls."""
+    from dagster_investigation import investigate_queued_job
+
+    norm_cik = cik.zfill(10)
+    import_recovery_queue_tickets(conn, cik=norm_cik, limit=max_jobs)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT e.id, e.cik, e.accession, e.fiscal_year, e.fiscal_quarter, e.period_end::text,
+                   e.metric, e.source_run_id,
+                   COALESCE((SELECT q.review FROM public.sector_audit_queue q
+                              WHERE q.cik = e.cik AND q.accession = e.accession AND q.field = e.metric
+                              LIMIT 1), '') AS review
+              FROM public.exceptions e
+             WHERE e.cik = %s
+               AND e.investigation_status IN ('open', 'waiting_for_ai_capacity', 'abstained')
+             ORDER BY e.metric ASC, e.period_end DESC
+             LIMIT %s
+            """,
+            (norm_cik, max(1, min(25, int(max_jobs)))),
+        )
+        rows = [
+            {
+                "exception_id": r[0],
+                "cik": r[1],
+                "accession": r[2],
+                "fiscal_year": r[3],
+                "fiscal_quarter": r[4],
+                "period_end": r[5],
+                "metric": r[6],
+                "source_run_id": r[7],
+                "review": r[8],
+            }
+            for r in cur.fetchall()
+        ]
+
+    groups = group_company_exceptions(rows)
+    ai_calls_used = 0
+    outcomes: list[dict[str, Any]] = []
+    for (metric, cause), members in groups.items():
+        group_needs_ai = False
+        for idx, m in enumerate(members):
+            if group_needs_ai and ai_calls_used >= max_ai_calls:
+                outcomes.append({
+                    "exception_id": m["exception_id"],
+                    "accession": m["accession"],
+                    "group": f"{metric}:{cause}",
+                    "status": "skipped_redundant_ai_budget",
+                })
+                continue
+
+            rec_json = (record_json_by_accession or {}).get(m["accession"], "")
+            cooldown = get_api_rate_limit_cooldown(conn, provider="groq")
+            cfg = {
+                "ops": {
+                    "load_exception_target": {
+                        "config": {
+                            "cik": m["cik"],
+                            "accession": m["accession"],
+                            "period_end": m["period_end"],
+                            "metric": m["metric"],
+                            "quarter": m["fiscal_quarter"] or 4,
+                            "fsds_dir": fsds_dir,
+                            "record_json": rec_json,
+                            "mock_ai_response_json": mock_ai_response_json,
+                            "ai_cooldown_seconds": cooldown["remaining_seconds"] if cooldown else 0.0,
+                        }
+                    }
+                }
+            }
+            res = investigate_queued_job.execute_in_process(run_config=cfg)
+            summary = res.output_for_node("verify_and_record_outcome")
+            bundle = res.output_for_node("retrieve_trusted_evidence_no_retry")
+            if not summary.get("ai_skipped"):
+                ai_calls_used += 1
+                if summary.get("final_decision") in ("abstain", "partial_resolution"):
+                    group_needs_ai = True
+            persisted = persist_investigation_outcome(
+                conn,
+                summary,
+                evidence_items=bundle["evidence"],
+                disclosure_facts=summary.get("disclosure_facts"),
+                cik=m["cik"],
+                fiscal_year=m["fiscal_year"],
+                fiscal_quarter=m["fiscal_quarter"],
+                source_run_id=m["source_run_id"],
+                actor="company_grouped_worker",
+                auto_publish=True,
+            )
+            outcomes.append({
+                "exception_id": m["exception_id"],
+                "accession": m["accession"],
+                "group": f"{metric}:{cause}",
+                "ai_skipped": bool(summary.get("ai_skipped")),
+                "approval_status": persisted["approval_status"],
+                "value_usd_m": summary.get("value_usd_m"),
+            })
+    return {
+        "cik": norm_cik,
+        "groups": len(groups),
+        "ai_calls_used": ai_calls_used,
+        "outcomes": outcomes,
+    }
+
+
 def claim_next_investigation_job(
     conn: Any,
     *,

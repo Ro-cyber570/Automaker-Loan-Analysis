@@ -157,6 +157,12 @@ export default function Home() {
     [error, setError] = useState(""),
     [loading, setLoading] = useState(true),
     [view, setView] = useState<View>("overview");
+  useEffect(() => {
+    const v = new URLSearchParams(window.location.search).get("view");
+    if (v === "overview" || v === "companies" || v === "quality" || v === "investigations" || v === "sources") {
+      setView(v);
+    }
+  }, []);
   const [selected, setSelected] = useState<string[]>([]),
     [startYear, setStart] = useState<number | null>(null),
     [endYear, setEnd] = useState<number | null>(null),

@@ -208,6 +208,314 @@ export async function readInvestigationDetail(connectionString, exceptionId, poo
   };
 }
 
+export async function readCompanyInvestigations(connectionString, filters = {}, poolOverride = null) {
+  const pool = poolOverride || getPool(connectionString);
+  const regRes = await pool.query(`SELECT to_regclass('public.sector_audit_queue') IS NOT NULL AS has_audit`);
+  const hasAuditQueue = Boolean(regRes.rows[0]?.has_audit);
+
+  const recoveryCte = hasAuditQueue
+    ? `
+      recovery_open AS (
+        SELECT DISTINCT ON (q.cik, q.accession, q.period_end, q.field)
+          q.cik,
+          COALESCE(c.company, q.company, q.cik) AS company,
+          COALESCE(c.sic, q.sic, '') AS sic,
+          COALESCE(c.industry, '') AS industry,
+          q.field AS metric,
+          q.period_end,
+          'recovery_queue'::text AS bucket_status
+        FROM public.sector_audit_queue q
+        JOIN public.company_quarterly_facts c
+          ON c.cik = q.cik AND c.accession = q.accession AND c.period_end = q.period_end
+        WHERE q.field IN ('current_debt_usd_m', 'capex_ytd_usd_m')
+          AND c.source_run_id IS NOT NULL
+          AND (
+            (q.field = 'current_debt_usd_m' AND c.current_debt_usd_m IS NULL)
+            OR (q.field = 'capex_ytd_usd_m' AND c.capex_ytd_usd_m IS NULL)
+            OR c.data_status = 'review'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.exceptions e
+             WHERE e.cik = q.cik AND e.accession = q.accession
+               AND e.period_end = q.period_end AND e.metric = q.field
+          )
+        ORDER BY q.cik, q.accession, q.period_end, q.field, q.loaded_at DESC
+      ),`
+    : `
+      recovery_open AS (
+        SELECT NULL::text AS cik, NULL::text AS company, NULL::text AS sic, NULL::text AS industry,
+               NULL::text AS metric, NULL::date AS period_end, NULL::text AS bucket_status
+        WHERE false
+      ),`;
+
+  const clauses = [];
+  const params = [];
+  if (filters.company) {
+    params.push(`%${String(filters.company).trim()}%`);
+    clauses.push(`(agg.company ILIKE $${params.length} OR agg.cik ILIKE $${params.length})`);
+  }
+  if (filters.sector) {
+    params.push(String(filters.sector).trim());
+    clauses.push(`(agg.sic = $${params.length} OR agg.industry ILIKE $${params.length})`);
+  }
+  if (filters.status === "resolved") {
+    clauses.push(`agg.resolved_count > 0`);
+  } else if (filters.status === "partial") {
+    clauses.push(`agg.partial_count > 0`);
+  } else if (filters.status === "pending") {
+    clauses.push(`agg.pending_count > 0`);
+  } else if (filters.status === "waiting_for_ai_capacity") {
+    clauses.push(`agg.waiting_count > 0`);
+  }
+  const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+
+  const query = `
+    WITH company_meta AS (
+      SELECT DISTINCT ON (cik) cik, company, sic, industry
+      FROM public.company_quarterly_facts
+      ORDER BY cik, fiscal_year DESC, fiscal_quarter DESC
+    ),
+    exc_rows AS (
+      SELECT
+        e.cik,
+        COALESCE(m.company, e.cik) AS company,
+        COALESCE(m.sic, '') AS sic,
+        COALESCE(m.industry, '') AS industry,
+        e.metric,
+        e.period_end,
+        e.investigation_status AS bucket_status
+      FROM public.exceptions e
+      LEFT JOIN company_meta m ON m.cik = e.cik
+      WHERE e.investigation_status <> 'superseded'
+    ),
+    ${recoveryCte}
+    combined AS (
+      SELECT * FROM exc_rows
+      UNION ALL
+      SELECT * FROM recovery_open
+    ),
+    agg AS (
+      SELECT
+        c.cik,
+        MAX(c.company) AS company,
+        MAX(NULLIF(c.sic, '')) AS sic,
+        MAX(NULLIF(c.industry, '')) AS industry,
+        ARRAY_AGG(DISTINCT c.metric ORDER BY c.metric) AS affected_metrics,
+        COUNT(*)::int AS total_issues,
+        COUNT(*) FILTER (WHERE c.bucket_status = 'approved')::int AS resolved_count,
+        COUNT(*) FILTER (WHERE c.bucket_status = 'partial_resolution')::int AS partial_count,
+        COUNT(*) FILTER (WHERE c.bucket_status IN ('open', 'in_progress', 'waiting_for_ai_capacity', 'awaiting_approval', 'abstained', 'recovery_queue'))::int AS pending_count,
+        COUNT(*) FILTER (WHERE c.bucket_status = 'waiting_for_ai_capacity')::int AS waiting_count,
+        COUNT(*) FILTER (WHERE c.bucket_status = 'recovery_queue')::int AS recovery_queue_count,
+        MAX(c.period_end)::text AS latest_period_end
+      FROM combined c
+      GROUP BY c.cik
+    )
+    SELECT * FROM agg
+    ${whereSql}
+    ORDER BY agg.pending_count DESC, agg.total_issues DESC, agg.company ASC
+  `;
+
+  const res = await pool.query(query, params);
+  const sectorsRes = await pool.query(
+    `SELECT DISTINCT sic, industry FROM public.company_quarterly_facts WHERE sic <> '' ORDER BY industry, sic`
+  );
+  return { companies: res.rows, sectors: sectorsRes.rows };
+}
+
+export async function readCompanyInvestigationDetail(connectionString, cik, poolOverride = null) {
+  const pool = poolOverride || getPool(connectionString);
+  const normCik = String(cik).trim().padStart(10, "0");
+
+  const metaRes = await pool.query(
+    `SELECT cik, company, sic, industry FROM public.company_quarterly_facts WHERE cik = $1 ORDER BY fiscal_year DESC, fiscal_quarter DESC LIMIT 1`,
+    [normCik]
+  );
+
+  const excRes = await pool.query(
+    `
+    SELECT
+      e.id, e.cik, e.accession, e.fiscal_year, e.fiscal_quarter, e.period_end::text AS period_end,
+      e.metric, e.scope, e.source_run_id, e.investigation_status, e.created_at, e.updated_at,
+      CASE
+        WHEN e.metric = 'current_debt_usd_m' THEN q.current_debt_usd_m
+        WHEN e.metric = 'capex_ytd_usd_m' THEN q.capex_ytd_usd_m
+        ELSE NULL
+      END AS original_value_usd_m,
+      r.id AS resolution_id, r.resolution_path, r.proposal_status, r.proposed_value_usd_m,
+      r.verified_value_usd_m, r.verification_decision, r.reconciliation_basis, r.explanation,
+      r.rule_id, r.rule_version, r.calculation_trace, r.partial_resolution, r.approval_status,
+      r.reviewed_by, r.reviewed_at,
+      j.id AS job_id, j.status AS job_status, j.worker_id AS job_worker_id,
+      j.attempt_count AS job_attempt_count, j.max_attempts AS job_max_attempts,
+      j.next_attempt_at AS job_next_attempt_at, j.dagster_run_id AS job_dagster_run_id,
+      j.failure_reason AS job_failure_reason
+    FROM public.exceptions e
+    LEFT JOIN public.company_quarterly_facts q
+      ON q.cik = e.cik AND q.fiscal_year = e.fiscal_year AND q.fiscal_quarter = e.fiscal_quarter
+    LEFT JOIN LATERAL (
+      SELECT * FROM public.resolutions res WHERE res.exception_id = e.id ORDER BY res.created_at DESC, res.id DESC LIMIT 1
+    ) r ON true
+    LEFT JOIN LATERAL (
+      SELECT * FROM public.investigation_jobs job WHERE job.exception_id = e.id ORDER BY job.created_at DESC, job.id DESC LIMIT 1
+    ) j ON true
+    WHERE e.cik = $1 AND e.investigation_status <> 'superseded'
+    ORDER BY e.metric ASC, e.period_end DESC
+    `,
+    [normCik]
+  );
+
+  const exceptions = [];
+  for (const row of excRes.rows) {
+    const [evRes, auditRes, dispRes] = await Promise.all([
+      pool.query(`SELECT * FROM public.evidence WHERE exception_id = $1 ORDER BY id ASC LIMIT 25`, [row.id]),
+      pool.query(`SELECT * FROM public.audit_history WHERE exception_id = $1 ORDER BY created_at ASC, id ASC`, [row.id]),
+      pool.query(`SELECT * FROM public.exception_disputes WHERE exception_id = $1 ORDER BY created_at ASC, id ASC`, [row.id]),
+    ]);
+    exceptions.push({
+      ...row,
+      filing_url: secFilingIndexUrl(row.cik, row.accession),
+      evidence: evRes.rows,
+      audit_history: auditRes.rows,
+      disputes: dispRes.rows,
+    });
+  }
+
+  let recoveryItems = [];
+  const regRes = await pool.query(`SELECT to_regclass('public.sector_audit_queue') IS NOT NULL AS has_audit`);
+  if (regRes.rows[0]?.has_audit) {
+    const recRes = await pool.query(
+      `
+      SELECT DISTINCT ON (q.cik, q.accession, q.period_end, q.field)
+        q.cik, q.accession, q.period_end::text AS period_end, q.field AS metric,
+        q.filing_url, q.review, q.next_step, c.fiscal_year, c.fiscal_quarter, c.source_run_id
+      FROM public.sector_audit_queue q
+      JOIN public.company_quarterly_facts c
+        ON c.cik = q.cik AND c.accession = q.accession AND c.period_end = q.period_end
+      WHERE q.cik = $1
+        AND q.field IN ('current_debt_usd_m', 'capex_ytd_usd_m')
+        AND c.source_run_id IS NOT NULL
+        AND (
+          (q.field = 'current_debt_usd_m' AND c.current_debt_usd_m IS NULL)
+          OR (q.field = 'capex_ytd_usd_m' AND c.capex_ytd_usd_m IS NULL)
+          OR c.data_status = 'review'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM public.exceptions e
+           WHERE e.cik = q.cik AND e.accession = q.accession
+             AND e.period_end = q.period_end AND e.metric = q.field
+        )
+      ORDER BY q.cik, q.accession, q.period_end DESC, q.field, q.loaded_at DESC
+      `,
+      [normCik]
+    );
+    recoveryItems = recRes.rows;
+  }
+
+  return {
+    company: metaRes.rows[0] || { cik: normCik, company: normCik, sic: "", industry: "" },
+    exceptions,
+    recovery_items: recoveryItems,
+  };
+}
+
+export async function importRecoveryTicketsForCompany(
+  connectionString,
+  { cik, requestedBy = "recovery_queue_sync", limit = 50 },
+  poolOverride = null
+) {
+  const pool = poolOverride || getPool(connectionString);
+  const normCik = String(cik).trim().padStart(10, "0");
+  const regRes = await pool.query(`SELECT to_regclass('public.sector_audit_queue') IS NOT NULL AS has_audit`);
+  if (!regRes.rows[0]?.has_audit) return { imported: 0, exception_ids: [] };
+
+  await pool.query("BEGIN");
+  try {
+    const res = await pool.query(
+      `
+      WITH candidates AS (
+        SELECT DISTINCT ON (q.cik, q.accession, q.period_end, q.field)
+          q.cik, q.accession, c.fiscal_year, c.fiscal_quarter, q.period_end, q.field AS metric, c.source_run_id
+        FROM public.sector_audit_queue q
+        JOIN public.company_quarterly_facts c
+          ON c.cik = q.cik AND c.accession = q.accession AND c.period_end = q.period_end
+        WHERE q.cik = $1
+          AND q.field IN ('current_debt_usd_m', 'capex_ytd_usd_m')
+          AND c.source_run_id IS NOT NULL
+          AND (
+            (q.field = 'current_debt_usd_m' AND c.current_debt_usd_m IS NULL)
+            OR (q.field = 'capex_ytd_usd_m' AND c.capex_ytd_usd_m IS NULL)
+            OR c.data_status = 'review'
+          )
+        ORDER BY q.cik, q.accession, q.period_end DESC, q.field, q.loaded_at DESC
+        LIMIT $2
+      )
+      INSERT INTO public.exceptions (
+        cik, accession, fiscal_year, fiscal_quarter, period_end, metric, scope, source_run_id, investigation_status
+      )
+      SELECT cik, accession, fiscal_year, fiscal_quarter, period_end, metric, 'consolidated', source_run_id, 'open'
+      FROM candidates
+      ON CONFLICT (cik, accession, period_end, metric, scope) DO NOTHING
+      RETURNING id
+      `,
+      [normCik, Math.min(200, Math.max(1, Number(limit) || 50))]
+    );
+    for (const row of res.rows) {
+      await pool.query(
+        `INSERT INTO public.audit_history (exception_id, event_type, actor, payload) VALUES ($1, 'recovery_ticket_imported', $2, '{}'::jsonb)`,
+        [row.id, requestedBy]
+      );
+    }
+    await pool.query("COMMIT");
+    return { imported: res.rows.length, exception_ids: res.rows.map((r) => r.id) };
+  } catch (err) {
+    await pool.query("ROLLBACK");
+    throw err;
+  }
+}
+
+export async function enqueueCompanyInvestigations(
+  connectionString,
+  { cik, requestedBy = "admin", maxJobs = 5 },
+  poolOverride = null
+) {
+  const pool = poolOverride || getPool(connectionString);
+  const normCik = String(cik).trim().padStart(10, "0");
+  const boundedMax = Math.min(10, Math.max(1, Number(maxJobs) || 5));
+
+  const imported = await importRecoveryTicketsForCompany(connectionString, { cik: normCik, requestedBy }, poolOverride);
+  const excRes = await pool.query(
+    `
+    SELECT id, cik, accession, period_end::text AS period_end, fiscal_quarter, metric
+    FROM public.exceptions
+    WHERE cik = $1
+      AND investigation_status IN ('open', 'waiting_for_ai_capacity', 'abstained')
+    ORDER BY metric ASC, period_end DESC
+    LIMIT $2
+    `,
+    [normCik, boundedMax]
+  );
+
+  const jobs = [];
+  for (const row of excRes.rows) {
+    jobs.push(
+      await enqueueInvestigationJob(
+        connectionString,
+        {
+          cik: row.cik,
+          accession: row.accession,
+          period_end: row.period_end,
+          metric: row.metric,
+          quarter: row.fiscal_quarter || 4,
+          requestedBy,
+        },
+        poolOverride
+      )
+    );
+  }
+  return { cik: normCik, tickets_imported: imported.imported, jobs_enqueued: jobs.length, jobs };
+}
+
 export async function requireAuthenticatedUser(request) {
   const configuredToken = process.env.INVESTIGATION_ADMIN_TOKEN?.trim();
   const authHeader = request.headers.get("authorization") || "";

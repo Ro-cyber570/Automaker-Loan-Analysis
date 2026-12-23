@@ -4,7 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { PGlite } from "../../../../FilingSignal-Debug-8fe1ad7/phase4/vendor/pglite/package/dist/index.js";
 import {
+  enqueueCompanyInvestigations,
   enqueueInvestigationJob,
+  importRecoveryTicketsForCompany,
+  readCompanyInvestigationDetail,
+  readCompanyInvestigations,
   readInvestigationDetail,
   readInvestigations,
   requireAdmin,
@@ -12,6 +16,8 @@ import {
   submitExceptionDispute,
 } from "../lib/investigations.server.mjs";
 import { POST as disputePost } from "../app/api/investigations/[id]/dispute/route.ts";
+import { POST as companyTriggerPost } from "../app/api/investigations/companies/[cik]/trigger/route.ts";
+import { GET as companiesGet } from "../app/api/investigations/companies/route.ts";
 import { GET as listGet } from "../app/api/investigations/route.ts";
 import { GET as detailGet } from "../app/api/investigations/[id]/route.ts";
 import { POST as decisionPost } from "../app/api/investigations/[id]/decision/route.ts";
@@ -192,4 +198,79 @@ test("Authenticated non-admin disputes succeed while admin actions reject non-ad
     if (prevDb === undefined) delete process.env.INVESTIGATION_DB_URL;
     else process.env.INVESTIGATION_DB_URL = prevDb;
   }
+});
+
+test("Company-level aggregation, recovery queue import, filtering and admin trigger", async () => {
+  const db = new PGlite();
+  await db.exec(
+    "CREATE TABLE public.company_quarterly_facts (cik text, company text, sic text, industry text, fiscal_year integer, fiscal_quarter integer, period_end date, accession text, current_debt_usd_m numeric, capex_ytd_usd_m numeric, data_status text, source_run_id bigint);" +
+    "CREATE TABLE public.sector_audit_queue (id bigserial PRIMARY KEY, sic text, cik text, company text, accession text, period_end date, field text, filing_url text, review text, next_step text, loaded_at timestamptz DEFAULT now());" +
+    "CREATE TABLE public.exceptions (id bigserial PRIMARY KEY, cik text, accession text, fiscal_year integer, fiscal_quarter integer, period_end date, metric text, scope text DEFAULT 'consolidated', source_run_id bigint, investigation_status text DEFAULT 'open', created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(), UNIQUE (cik, accession, period_end, metric, scope));" +
+    "CREATE TABLE public.resolutions (id bigserial PRIMARY KEY, exception_id bigint, resolution_path text, proposal_status text, proposed_value_usd_m numeric, verified_value_usd_m numeric, verification_decision text, reconciliation_basis text, explanation text, rule_id text, rule_version text, calculation_trace jsonb, partial_resolution jsonb, approval_status text, reviewed_by text, reviewed_at timestamptz, created_at timestamptz DEFAULT now());" +
+    "CREATE TABLE public.investigation_jobs (id bigserial PRIMARY KEY, exception_id bigint, status text, worker_id text, claim_token text, attempt_count integer DEFAULT 0, max_attempts integer DEFAULT 3, next_attempt_at timestamptz, dagster_run_id text, failure_reason text DEFAULT '', requested_by text, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now());" +
+    "CREATE UNIQUE INDEX idx_jobs_active ON public.investigation_jobs (exception_id) WHERE status IN ('queued', 'claimed');" +
+    "CREATE TABLE public.evidence (id bigserial PRIMARY KEY, exception_id bigint, evidence_id text, concept text, value numeric, unit text, conflict boolean, source_ref text);" +
+    "CREATE TABLE public.audit_history (id bigserial PRIMARY KEY, exception_id bigint, resolution_id bigint, event_type text, actor text, payload jsonb, created_at timestamptz DEFAULT now());" +
+    "CREATE TABLE public.exception_disputes (id bigserial PRIMARY KEY, exception_id bigint, resolution_id bigint, parent_id bigint, author_email text, reason text, supporting_evidence_refs jsonb, status text, created_at timestamptz DEFAULT now());" +
+    "INSERT INTO public.company_quarterly_facts VALUES ('0000037996', 'FORD MOTOR CO', '3711', 'MOTOR VEHICLES', 2026, 1, '2026-03-31', '0000037996-26-000086', NULL, 100, 'review', 100);" +
+    "INSERT INTO public.company_quarterly_facts VALUES ('0000037996', 'FORD MOTOR CO', '3711', 'MOTOR VEHICLES', 2026, 2, '2026-06-30', '0000037996-26-000156', NULL, 200, 'review', 100);" +
+    "INSERT INTO public.company_quarterly_facts VALUES ('0001534701', 'PHILLIPS 66', '2911', 'PETROLEUM REFINING', 2025, 4, '2025-12-31', '0001534701-26-000006', 1038, NULL, 'review', 100);" +
+    "INSERT INTO public.exceptions (cik, accession, fiscal_year, fiscal_quarter, period_end, metric, source_run_id, investigation_status) VALUES ('0000037996', '0000037996-26-000086', 2026, 1, '2026-03-31', 'current_debt_usd_m', 100, 'approved');" +
+    "INSERT INTO public.sector_audit_queue (cik, company, accession, period_end, field, filing_url, review, next_step) VALUES ('0000037996', 'FORD MOTOR CO', '0000037996-26-000156', '2026-06-30', 'current_debt_usd_m', 'https://www.sec.gov/f2', 'missing debt', 'review');" +
+    "INSERT INTO public.sector_audit_queue (cik, company, accession, period_end, field, filing_url, review, next_step) VALUES ('0001534701', 'PHILLIPS 66', '0001534701-26-000006', '2025-12-31', 'capex_ytd_usd_m', 'https://www.sec.gov/p1', 'missing capex', 'review');"
+  );
+  const poolAdapter = { query: (sql, params) => db.query(sql, params) };
+
+  const all = await readCompanyInvestigations(null, {}, poolAdapter);
+  assert.equal(all.companies.length, 2);
+  const ford = all.companies.find((c) => c.cik === "0000037996");
+  assert.equal(ford.total_issues, 2);
+  assert.equal(ford.resolved_count, 1);
+  assert.equal(ford.pending_count, 1);
+  assert.equal(ford.recovery_queue_count, 1);
+
+  const bySector = await readCompanyInvestigations(null, { sector: "2911" }, poolAdapter);
+  assert.equal(bySector.companies.length, 1);
+  assert.equal(bySector.companies[0].cik, "0001534701");
+
+  const detail = await readCompanyInvestigationDetail(null, "37996", poolAdapter);
+  assert.equal(detail.exceptions.length, 1);
+  assert.equal(detail.recovery_items.length, 1);
+
+  // Separate ticket creation from job execution
+  const imp = await importRecoveryTicketsForCompany(null, { cik: "37996" }, poolAdapter);
+  assert.equal(imp.imported, 1);
+  const jobsBefore = await db.query("SELECT COUNT(*)::int AS cnt FROM public.investigation_jobs");
+  assert.equal(jobsBefore.rows[0].cnt, 0);
+
+  // Enqueue company investigation jobs in controlled batch
+  const enq = await enqueueCompanyInvestigations(null, { cik: "37996", maxJobs: 5 }, poolAdapter);
+  assert.equal(enq.jobs_enqueued, 1);
+
+  // Admin authorization enforced on company trigger route and admin visibility flag
+  const prevDb = process.env.INVESTIGATION_DB_URL;
+  const prevTok = process.env.INVESTIGATION_ADMIN_TOKEN;
+  delete process.env.INVESTIGATION_DB_URL;
+  process.env.INVESTIGATION_ADMIN_TOKEN = "adm-secret";
+  try {
+    const anonCompanies = await (await companiesGet(new Request("http://localhost/api/investigations/companies"))).json();
+    assert.equal(anonCompanies.is_admin, false);
+    const adminCompanies = await (await companiesGet(new Request("http://localhost/api/investigations/companies", {
+      headers: { "x-admin-token": "adm-secret" },
+    }))).json();
+    assert.equal(adminCompanies.is_admin, true);
+  } finally {
+    if (prevDb === undefined) delete process.env.INVESTIGATION_DB_URL;
+    else process.env.INVESTIGATION_DB_URL = prevDb;
+    if (prevTok === undefined) delete process.env.INVESTIGATION_ADMIN_TOKEN;
+    else process.env.INVESTIGATION_ADMIN_TOKEN = prevTok;
+  }
+
+  const unauthTrigger = await companyTriggerPost(
+    new Request("http://localhost/api/investigations/companies/37996/trigger", { method: "POST" }),
+    { params: Promise.resolve({ cik: "37996" }) }
+  );
+  assert.equal(unauthTrigger.status, 401);
+
+  await db.close();
 });
