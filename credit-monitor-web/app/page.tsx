@@ -80,6 +80,7 @@ import {
   signals,
 } from "../lib/financials";
 import { StressPanel } from "../components/stress-panel";
+import { InvestigationsPanel } from "../components/investigations-panel";
 const colors = [
   "var(--chart-primary)",
   "var(--chart-secondary)",
@@ -114,7 +115,7 @@ const reviewMetricChecks: Record<string, string> = {
   ocf_ytd_usd_m: "Check net cash from operating activities on the consolidated cash flow statement. Match the fiscal year-to-date period and scope.",
   capex_ytd_usd_m: "Check the investing section for purchases of property, plant and equipment. Verify the fiscal year-to-date period and whether the line combines other investments.",
 };
-type View = "overview" | "companies" | "quality" | "sources";
+type View = "overview" | "companies" | "quality" | "investigations" | "sources";
 type CompanyScope = "peers" | "all" | "watchlist";
 const emptyRows: Row[] = [];
 const localRecheck = process.env.NODE_ENV !== "production";
@@ -122,6 +123,7 @@ const titles = {
   overview: "Company financial monitor",
   companies: "Company review",
   quality: "Data quality",
+  investigations: "Investigation Center",
   sources: "Filing register",
 };
 const subtitles = {
@@ -130,6 +132,8 @@ const subtitles = {
   companies: "Explore companies available in your selected dataset.",
   quality:
     "Inspect missing mappings separately from financial screening signals.",
+  investigations:
+    "Review exception investigations, SEC evidence provenance, and human approval status.",
   sources: "Open the SEC filing behind each company-quarter.",
 };
 export default function Home() {
@@ -1098,6 +1102,16 @@ export default function Home() {
             )}
           </button>
           <button
+            className={view === "investigations" ? "active" : ""}
+            onClick={() => navigate("investigations")}
+            onMouseEnter={showTip("Investigation Center — Exceptions, SEC evidence & approvals")}
+            onMouseLeave={hideTip}
+            aria-label="Investigations"
+          >
+            <FileCheck2 size={19} />
+            <span className="nav-text">Investigations</span>
+          </button>
+          <button
             className={view === "sources" ? "active" : ""}
             onClick={() => navigate("sources")}
             onMouseEnter={showTip("Filing sources — SEC EDGAR register")}
@@ -1187,6 +1201,7 @@ export default function Home() {
                   overview: "Overview",
                   companies: "Companies",
                   quality: "Data quality",
+                  investigations: "Investigations",
                   sources: "Filing sources",
                 }[view]
               }
@@ -2192,6 +2207,7 @@ export default function Home() {
                   </div>
                 </section>
               )}
+              {view === "investigations" && <InvestigationsPanel />}
               {view === "sources" && (
                 <section className="panel">
                   <div className="panel-heading">

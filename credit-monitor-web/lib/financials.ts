@@ -48,6 +48,20 @@ export type Row = {
   api_verified_fields: string;
   source_mode?: string;
   is_selected?: boolean;
+  original_current_debt_usd_m?: number | null;
+  original_capex_ytd_usd_m?: number | null;
+  original_capex_quarter_usd_m?: number | null;
+  original_cash_to_current_debt?: number | null;
+  original_free_cash_flow_usd_m?: number | null;
+  original_debt_basis?: string;
+  original_capex_basis?: string;
+  original_data_status?: string;
+  debt_overlay_applied?: boolean;
+  capex_overlay_applied?: boolean;
+  overlay_resolution_id?: number | null;
+  overlay_source_run_id?: number | null;
+  overlay_reviewed_by?: string | null;
+  overlay_reviewed_at?: string | null;
   [key: string]: unknown;
 };
 
@@ -173,6 +187,13 @@ const numeric = [
   "ebit_usd_m",
   "interest_expense_usd_m",
   "da_usd_m",
+  "original_current_debt_usd_m",
+  "original_capex_ytd_usd_m",
+  "original_capex_quarter_usd_m",
+  "original_cash_to_current_debt",
+  "original_free_cash_flow_usd_m",
+  "overlay_resolution_id",
+  "overlay_source_run_id",
 ];
 
 function computeFilingLagDays(filingDate: unknown, periodEnd: unknown): number | null {

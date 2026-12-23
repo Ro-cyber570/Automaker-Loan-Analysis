@@ -1,5 +1,36 @@
 import pg from "pg";
 
+const watchlistEffectiveQuery = `
+  SELECT to_jsonb(w) || jsonb_build_object(
+    'original_current_debt_usd_m', w.current_debt_usd_m,
+    'original_capex_ytd_usd_m', w.capex_ytd_usd_m,
+    'original_capex_quarter_usd_m', w.capex_quarter_usd_m,
+    'original_cash_to_current_debt', w.cash_to_current_debt,
+    'original_free_cash_flow_usd_m', w.free_cash_flow_usd_m,
+    'original_debt_basis', w.debt_basis,
+    'original_capex_basis', w.capex_basis,
+    'original_data_status', w.data_status,
+    'current_debt_usd_m', e.effective_current_debt_usd_m,
+    'capex_ytd_usd_m', e.effective_capex_ytd_usd_m,
+    'capex_quarter_usd_m', e.effective_capex_quarter_usd_m,
+    'cash_to_current_debt', e.effective_cash_to_current_debt,
+    'free_cash_flow_usd_m', e.effective_free_cash_flow_usd_m,
+    'debt_basis', e.effective_debt_basis,
+    'capex_basis', e.effective_capex_basis,
+    'data_status', e.effective_data_status,
+    'debt_overlay_applied', e.debt_overlay_applied,
+    'capex_overlay_applied', e.capex_overlay_applied,
+    'overlay_resolution_id', e.overlay_resolution_id,
+    'overlay_source_run_id', e.overlay_source_run_id,
+    'overlay_reviewed_by', e.overlay_reviewed_by,
+    'overlay_reviewed_at', e.overlay_reviewed_at
+  ) AS observation
+  FROM public.v_watchlist_financials AS w
+  JOIN public.v_effective_company_quarterly_facts AS e
+    ON e.cik = w.cik AND e.fiscal_year = w.fiscal_year AND e.fiscal_quarter = w.fiscal_quarter
+  ORDER BY w.cik, w.fiscal_year, w.fiscal_quarter, w.sic
+`;
+
 const watchlistQuery = `
   SELECT to_jsonb(f) AS observation
   FROM public.v_watchlist_financials AS f
@@ -52,15 +83,23 @@ function getPool(connectionString) {
   return pool;
 }
 
-export async function readReportingView(connectionString) {
-  const pool = getPool(connectionString);
+export async function readReportingView(connectionString, poolOverride = null) {
+  const pool = poolOverride || getPool(connectionString);
   try {
-    const { rows } = await pool.query(watchlistQuery);
+    const { rows } = await pool.query(watchlistEffectiveQuery);
     return rows.map(({ observation }) => observation);
   } catch (err) {
     if (err && err.code === "42P01") {
-      const { rows } = await pool.query(reportQuery);
-      return rows.map(({ observation }) => observation);
+      try {
+        const { rows } = await pool.query(watchlistQuery);
+        return rows.map(({ observation }) => observation);
+      } catch (innerErr) {
+        if (innerErr && innerErr.code === "42P01") {
+          const { rows } = await pool.query(reportQuery);
+          return rows.map(({ observation }) => observation);
+        }
+        throw innerErr;
+      }
     }
     throw err;
   }

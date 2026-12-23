@@ -37,7 +37,11 @@ export function projectCashShortfall(latest: Row, history: Row[], assumptions: S
         ? "Quarterly operating cash flow is missing."
         : "Reported operating cash flow is not verified as consolidated total operating cash flow.", evidence: row });
     }
-    if (row.capex_quarter_usd_m == null || row.capex_quarter_usd_m < 0 || row.capex_basis !== "capex_ppe") {
+    if (
+      row.capex_quarter_usd_m == null ||
+      row.capex_quarter_usd_m < 0 ||
+      !["capex_ppe", "ppe_machinery_equipment_conditional"].includes(row.capex_basis)
+    ) {
       issues.push({ reason: row.capex_quarter_usd_m == null
         ? "Compatible quarterly property, plant and equipment CapEx is missing."
         : row.capex_quarter_usd_m < 0 ? "Quarterly CapEx is negative and requires review."

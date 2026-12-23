@@ -335,6 +335,17 @@ def cash_balance(record):
     return resolve_cash_balance(record)[:2]
 
 
+_PPE_MACHINERY_LABELS = {
+    "purchasesofpropertyandequipment",
+    "purchaseofpropertyandequipment",
+    "purchaseofpropertyplantandequipment",
+    "purchasesofpropertyplantandequipment",
+    "acquisitionofpropertyandequipment",
+    "acquisitionspropertyandequipment",
+    "capitalexpenditures",
+}
+
+
 def resolve_capex_ytd(record, quarter):
     value, tag, basis = choose_with_basis(record, CAPEX_TAGS, quarter, "CF", CAPEX_BASIS)
     if value is not None:
@@ -420,6 +431,22 @@ def resolve_capex_ytd(record, quarter):
                     "+".join(f"{seg_tag}[{m}]" for m in segments),
                     override["basis"],
                 )
+    # Conditional generalized rule: PaymentsToAcquireMachineryAndEquipment only when sole PP&E CF line with full PP&E label
+    has_other_capex = any(l["stmt"] == "CF" and l["tag"] in CAPEX_TAGS for l in record["lines"])
+    if not has_other_capex:
+        mach_matches = [
+            l for l in record["lines"]
+            if l["stmt"] == "CF"
+            and l["tag"] == "PaymentsToAcquireMachineryAndEquipment"
+            and l["version"].startswith("us-gaap/")
+            and normalize(l["plabel"]) in _PPE_MACHINERY_LABELS
+        ]
+        mach_vals = {fact(record, l["tag"], l["version"], quarter) for l in mach_matches}
+        mach_vals.discard(None)
+        if len(mach_vals) == 1:
+            m_val = next(iter(mach_vals))
+            if m_val >= 0:
+                return m_val, "PaymentsToAcquireMachineryAndEquipment", "ppe_machinery_equipment_conditional"
     return None, "", ""
 
 

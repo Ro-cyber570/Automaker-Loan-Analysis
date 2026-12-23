@@ -8,6 +8,7 @@ import { GET as pbidsGet } from "../app/api/powerbi/pbids/route.ts";
 import { POST as ingestCompanyPost } from "../app/api/ingest/company/route.ts";
 import { POST as ingestSectorPost } from "../app/api/ingest/sector/route.ts";
 import { hasRequestedCoverage } from "../lib/ingest.server.ts";
+import { readReportingView } from "../lib/reporting.server.mjs";
 import { projectCashShortfall } from "../lib/stress.ts";
 import {
   buildDashboardReportHtml,
@@ -468,4 +469,87 @@ test("coverage and opening peers reflect the loaded observations", () => {
   assert.deepEqual(featuredPeers(rows, "cash_usd_m", false).map((row) => row.cik), ["A", "B"]);
   const fence = coverageUpperFence(rows, false);
   assert.ok(fence >= 6 && fence < 900);
+});
+
+test("readReportingView merges effective overlays into normalizeRows and stress simulation while preserving originals", async () => {
+  const mkRow = (q, capexQ, debt, dataStatus = "complete", overlay = false) => ({
+    cik: "0000000001",
+    company: "OVERLAY TEST CORP",
+    sic: "2834",
+    industry: "Pharmaceuticals",
+    fiscal_year: 2025,
+    fiscal_quarter: q,
+    ranking_year: 2025,
+    revenue_rank: 1,
+    period_end: `2025-0${q * 3}-28`,
+    accession: `0000000001-25-00000${q}`,
+    filing_date: "2025-08-01",
+    filing_url: `https://www.sec.gov/Archives/edgar/data/1/00000000012500000${q}/0000000001-25-00000${q}-index.html`,
+    cash_usd_m: 100,
+    current_debt_usd_m: debt,
+    cash_to_current_debt: debt > 0 ? 100 / debt : null,
+    ocf_quarter_usd_m: 20,
+    capex_quarter_usd_m: capexQ,
+    free_cash_flow_usd_m: 20 - capexQ,
+    cash_basis: "cash_and_equivalents",
+    debt_basis: "consolidated_current_debt",
+    ocf_basis: "ocf_total",
+    capex_basis: overlay ? "ppe_machinery_equipment_conditional" : "capex_ppe",
+    data_status: dataStatus,
+    original_current_debt_usd_m: overlay ? null : debt,
+    original_capex_quarter_usd_m: overlay ? null : capexQ,
+    original_data_status: overlay ? "review" : dataStatus,
+    debt_overlay_applied: overlay,
+    capex_overlay_applied: overlay,
+    overlay_resolution_id: overlay ? 42 : null,
+    overlay_reviewed_by: overlay ? "auto_publisher" : null,
+  });
+
+  const mockPool = {
+    async query(sql) {
+      assert.match(sql, /v_effective_company_quarterly_facts/);
+      return {
+        rows: [
+          { observation: mkRow(1, 5, 40) },
+          { observation: mkRow(2, 5, 40) },
+          { observation: mkRow(3, 5, 40) },
+          { observation: mkRow(4, 10, 50, "complete", true) },
+        ],
+      };
+    },
+  };
+
+  const rawRows = await readReportingView(null, mockPool);
+  const rows = normalizeRows(rawRows);
+  assert.equal(rows[3].current_debt_usd_m, 50);
+  assert.equal(rows[3].original_current_debt_usd_m, null);
+  assert.equal(rows[3].capex_basis, "ppe_machinery_equipment_conditional");
+  assert.equal(rows[3].debt_overlay_applied, true);
+  assert.equal(rows[3].overlay_resolution_id, 42);
+
+  const stress = projectCashShortfall(rows[3], rows, {
+    ocfShockPct: 0,
+    capexFloorPct: 100,
+    rateShockBps: 0,
+    rolloverPct: 100,
+  });
+  assert.equal(stress.shortfall, 0);
+  assert.equal(stress.ttmFcf, 55);
+
+  // Verify fallback to v_watchlist_financials when v_effective_company_quarterly_facts is absent (42P01)
+  let calls = 0;
+  const fallbackPool = {
+    async query() {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error("relation does not exist");
+        err.code = "42P01";
+        throw err;
+      }
+      return { rows: [{ observation: mkRow(1, 5, 40) }] };
+    },
+  };
+  const fallbackRows = await readReportingView(null, fallbackPool);
+  assert.equal(fallbackRows.length, 1);
+  assert.equal(calls, 2);
 });

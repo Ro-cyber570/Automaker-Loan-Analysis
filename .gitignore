@@ -4,5 +4,8 @@ __pycache__/
 output/
 selected-data/
 .env*
+.venv-dagster/
+.dagster_home/
+.dagster_io/
 credit-monitor-web/AGENTS.md
 credit-monitor-web/CLAUDE.md

@@ -1,0 +1,131 @@
+{
+  "registry_version": "1.0.0",
+  "rules": {
+    "CD-DIRECT-001": {
+      "rule_id": "CD-DIRECT-001",
+      "version": "1.0.0",
+      "metric": "current_debt_usd_m",
+      "accounting_references": [
+        "ASC 210-10-45-9 (Current liabilities include obligations due on demand or within one year/operating cycle)",
+        "ASC 470-10-45-1 (Short-term debt and current maturities of long-term debt)",
+        "ASC 842-20-45-1 (Separate presentation of finance lease vs operating lease liabilities)",
+        "SEC Reg S-X 5-02.19 (Accounts and notes payable / current portion of long-term debt)"
+      ],
+      "definition": "Direct consolidated carrying value of current debt reported on the balance sheet.",
+      "measurement_basis": "carrying_value_consolidated",
+      "required_evidence": {
+        "quarters": 0,
+        "unit": "USD",
+        "scope": "consolidated",
+        "allowed_concepts": [
+          "DebtCurrent",
+          "ShortTermBorrowings",
+          "LongTermDebtCurrent",
+          "LongTermDebtAndCapitalLeaseObligationsCurrent"
+        ]
+      },
+      "calculation_logic": "direct_reported_value",
+      "preconditions": [
+        "Must be consolidated (undimensioned) carrying value in USD at exact period_end.",
+        "Check ASC 842 leases, ASC 470-10-45-11 callable debt, ASC 470-10-45-14 refinancing, and ASC 835-30-45-1A valuation adjustments."
+      ],
+      "exceptions": [
+        "Operating lease liabilities are excluded from financial debt.",
+        "Principal-only maturities without carrying-value reconciliation are rejected."
+      ]
+    },
+    "CD-SUM-002": {
+      "rule_id": "CD-SUM-002",
+      "version": "1.0.0",
+      "metric": "current_debt_usd_m",
+      "accounting_references": [
+        "ASC 210-10-45-9",
+        "ASC 470-10-45-1",
+        "ASC 280-10-50 (Segment disclosures reconciled to consolidated totals)",
+        "SEC Reg S-X 5-02.19"
+      ],
+      "definition": "Non-overlapping component sum of consolidated current debt (exhaustive segment partition or additive current debt components).",
+      "measurement_basis": "carrying_value_consolidated_component_sum",
+      "required_evidence": {
+        "quarters": 0,
+        "unit": "USD",
+        "scope": "consolidated_or_exhaustive_partition"
+      },
+      "calculation_logic": "non_overlapping_component_sum",
+      "preconditions": [
+        "Components must be non-overlapping and reconcile to consolidated current debt.",
+        "Partial or captive-finance-only segment figures cannot be accepted as consolidated total."
+      ],
+      "exceptions": [
+        "Eliminations or duplicate overlapping debt tags are rejected."
+      ]
+    },
+    "CD-MATURITY-003": {
+      "rule_id": "CD-MATURITY-003",
+      "version": "1.0.0",
+      "metric": "current_debt_usd_m",
+      "accounting_references": [
+        "ASC 470-10-50-1 (Aggregate maturities of long-term debt for each of the five years following balance sheet date)",
+        "ASC 835-30-45-1A (Unamortized debt discount and issuance costs deducted from carrying amount)",
+        "ASC 470-10-45-11 (Callable debt / covenant violations)",
+        "ASC 470-10-45-14 (Short-term obligations expected to be refinanced)",
+        "ASC 842-20-45-1 (Lease liabilities)"
+      ],
+      "definition": "Next-12-month debt maturity reconciled to carrying value by accounting for unamortized discounts/issuance costs, leases, callable debt, and refinancing.",
+      "measurement_basis": "reconciled_maturity_to_carrying_value",
+      "required_evidence": {
+        "quarters": 0,
+        "unit": "USD",
+        "requires_carrying_reconciliation": true
+      },
+      "calculation_logic": "debt_maturity_reconciliation",
+      "preconditions": [
+        "Requires explicit reconciliation between principal/maturity amounts and carrying value (unamortized discount/issuance costs).",
+        "Unreconciled principal vs carrying differences block exact acceptance."
+      ],
+      "exceptions": [
+        "When principal and carrying amounts conflict without full reconciliation, emit partial_resolution (excluded from official metrics) or abstain."
+      ]
+    },
+    "CAPEX-DIRECT-001": {
+      "rule_id": "CAPEX-DIRECT-001",
+      "version": "1.0.0",
+      "metric": "capex_ytd_usd_m",
+      "accounting_references": [
+        "ASC 230-10-45-13 (Cash outflows for investing activities: payments to acquire property, plant, and equipment)"
+      ],
+      "definition": "Direct YTD cash outflows for property, plant, and equipment additions.",
+      "measurement_basis": "cash_flow_ytd_ppe_additions",
+      "required_evidence": {
+        "unit": "USD",
+        "scope": "consolidated"
+      },
+      "calculation_logic": "capex_direct_or_sum",
+      "preconditions": [
+        "Must exclude bundled acquisitions or marketable securities investments."
+      ],
+      "exceptions": [
+        "Combined CapEx + investments tags require policy_review_required."
+      ]
+    },
+    "CAPEX-SUM-002": {
+      "rule_id": "CAPEX-SUM-002",
+      "version": "1.0.0",
+      "metric": "capex_ytd_usd_m",
+      "accounting_references": [
+        "ASC 230-10-45-13"
+      ],
+      "definition": "Non-overlapping sum of YTD PP&E capital expenditure components.",
+      "measurement_basis": "cash_flow_ytd_ppe_component_sum",
+      "required_evidence": {
+        "unit": "USD",
+        "scope": "consolidated"
+      },
+      "calculation_logic": "capex_direct_or_sum",
+      "preconditions": [
+        "Components must be non-overlapping PP&E additions."
+      ],
+      "exceptions": []
+    }
+  }
+}
