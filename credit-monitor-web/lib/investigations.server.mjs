@@ -1,4 +1,48 @@
+import crypto from "node:crypto";
 import pg from "pg";
+
+export const REVIEWER_COOKIE_NAME = "filingsignal_reviewer";
+
+function getReviewerSessionSecret() {
+  const base =
+    process.env.INVESTIGATION_SESSION_SECRET?.trim() ||
+    process.env.INVESTIGATION_ADMIN_TOKEN?.trim() ||
+    process.env.NEON_DATABASE_URL?.trim() ||
+    process.env.INVESTIGATION_DB_URL?.trim() ||
+    "filingsignal-local-dev-secret";
+  return crypto.createHash("sha256").update(`reviewer-session:${base}`).digest();
+}
+
+export function signReviewerCookie(email) {
+  const payload = Buffer.from(JSON.stringify({ email: String(email).trim().toLowerCase(), iat: Date.now() })).toString("base64url");
+  const sig = crypto.createHmac("sha256", getReviewerSessionSecret()).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+export function verifyReviewerCookie(rawCookieHeader) {
+  if (!rawCookieHeader) return null;
+  const parts = String(rawCookieHeader).split(";").map((s) => s.trim());
+  const match = parts.find((p) => p.startsWith(`${REVIEWER_COOKIE_NAME}=`));
+  if (!match) return null;
+  const val = decodeURIComponent(match.slice(REVIEWER_COOKIE_NAME.length + 1));
+  const dot = val.indexOf(".");
+  if (dot <= 0) return null;
+  const payload = val.slice(0, dot);
+  const sig = val.slice(dot + 1);
+  const expected = crypto.createHmac("sha256", getReviewerSessionSecret()).update(payload).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (parsed && typeof parsed.email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.email)) {
+      return parsed.email;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 const pools = new Map();
 
@@ -225,7 +269,9 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
           q.period_end,
           'recovery_queue'::text AS bucket_status,
           NULL::numeric AS original_value_usd_m,
-          NULL::numeric AS verified_value_usd_m
+          NULL::numeric AS verified_value_usd_m,
+          NULL::text AS latest_approval_status,
+          NULL::text AS latest_job_status
         FROM public.sector_audit_queue q
         JOIN public.company_quarterly_facts c
           ON c.cik = q.cik AND c.accession = q.accession AND c.period_end = q.period_end
@@ -247,7 +293,8 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
       recovery_open AS (
         SELECT NULL::text AS cik, NULL::text AS company, NULL::text AS sic, NULL::text AS industry,
                NULL::text AS metric, NULL::date AS period_end, NULL::text AS bucket_status,
-               NULL::numeric AS original_value_usd_m, NULL::numeric AS verified_value_usd_m
+               NULL::numeric AS original_value_usd_m, NULL::numeric AS verified_value_usd_m,
+               NULL::text AS latest_approval_status, NULL::text AS latest_job_status
         WHERE false
       ),`;
 
@@ -261,10 +308,30 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
     params.push(String(filters.sector).trim());
     clauses.push(`(agg.sic = $${params.length} OR agg.industry ILIKE $${params.length})`);
   }
+  if (filters.metric) {
+    params.push(String(filters.metric).trim());
+    clauses.push(`$${params.length} = ANY(agg.affected_metrics)`);
+  }
+  if (filters.period) {
+    params.push(`${String(filters.period).trim()}%`);
+    clauses.push(`EXISTS (SELECT 1 FROM unnest(agg.periods) AS p WHERE p LIKE $${params.length})`);
+  }
   if (filters.status === "resolved") {
     clauses.push(`agg.resolved_count > 0`);
+  } else if (filters.status === "verified") {
+    clauses.push(`agg.verified_count > 0`);
+  } else if (filters.status === "confirmed") {
+    clauses.push(`agg.confirmed_count > 0`);
   } else if (filters.status === "partial") {
     clauses.push(`agg.partial_count > 0`);
+  } else if (filters.status === "insufficient_evidence") {
+    clauses.push(`agg.insufficient_evidence_count > 0`);
+  } else if (filters.status === "verification_rejected") {
+    clauses.push(`agg.rejected_count > 0`);
+  } else if (filters.status === "queued") {
+    clauses.push(`agg.queued_count > 0`);
+  } else if (filters.status === "processing") {
+    clauses.push(`agg.processing_count > 0`);
   } else if (filters.status === "pending") {
     clauses.push(`agg.pending_count > 0`);
   } else if (filters.status === "waiting_for_ai_capacity") {
@@ -292,7 +359,9 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
           WHEN e.metric = 'capex_ytd_usd_m' THEN q.capex_ytd_usd_m
           ELSE NULL
         END AS original_value_usd_m,
-        r.verified_value_usd_m
+        r.verified_value_usd_m,
+        r_lat.approval_status AS latest_approval_status,
+        j_lat.status AS latest_job_status
       FROM public.exceptions e
       LEFT JOIN company_meta m ON m.cik = e.cik
       LEFT JOIN public.company_quarterly_facts q
@@ -302,6 +371,16 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
          WHERE res.exception_id = e.id AND res.approval_status = 'approved'
          ORDER BY res.id DESC LIMIT 1
       ) r ON true
+      LEFT JOIN LATERAL (
+        SELECT approval_status FROM public.resolutions res2
+         WHERE res2.exception_id = e.id
+         ORDER BY res2.id DESC LIMIT 1
+      ) r_lat ON true
+      LEFT JOIN LATERAL (
+        SELECT status FROM public.investigation_jobs job
+         WHERE job.exception_id = e.id
+         ORDER BY job.id DESC LIMIT 1
+      ) j_lat ON true
       WHERE e.investigation_status <> 'superseded'
     ),
     ${recoveryCte}
@@ -317,8 +396,13 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
         MAX(NULLIF(c.sic, '')) AS sic,
         MAX(NULLIF(c.industry, '')) AS industry,
         ARRAY_AGG(DISTINCT c.metric ORDER BY c.metric) AS affected_metrics,
+        ARRAY_AGG(DISTINCT c.period_end::text ORDER BY c.period_end::text DESC) AS periods,
         COUNT(*)::int AS total_issues,
         COUNT(*) FILTER (WHERE c.bucket_status = 'approved')::int AS resolved_count,
+        COUNT(*) FILTER (
+          WHERE c.bucket_status = 'approved'
+            AND (c.original_value_usd_m IS NULL OR c.verified_value_usd_m IS DISTINCT FROM c.original_value_usd_m)
+        )::int AS verified_count,
         COUNT(*) FILTER (
           WHERE c.bucket_status = 'approved'
             AND (c.original_value_usd_m IS NULL OR c.verified_value_usd_m IS DISTINCT FROM c.original_value_usd_m)
@@ -329,7 +413,21 @@ export async function readCompanyInvestigations(connectionString, filters = {}, 
             AND c.verified_value_usd_m = c.original_value_usd_m
         )::int AS confirmed_count,
         COUNT(*) FILTER (WHERE c.bucket_status = 'partial_resolution')::int AS partial_count,
-        COUNT(*) FILTER (WHERE c.bucket_status IN ('open', 'in_progress', 'waiting_for_ai_capacity', 'awaiting_approval', 'abstained', 'recovery_queue'))::int AS pending_count,
+        COUNT(*) FILTER (WHERE c.bucket_status = 'abstained')::int AS insufficient_evidence_count,
+        COUNT(*) FILTER (WHERE c.bucket_status = 'open' AND c.latest_approval_status = 'rejected')::int AS rejected_count,
+        COUNT(*) FILTER (
+          WHERE c.latest_job_status = 'queued'
+            AND c.bucket_status NOT IN ('waiting_for_ai_capacity', 'approved', 'partial_resolution', 'abstained')
+        )::int AS queued_count,
+        COUNT(*) FILTER (
+          WHERE c.bucket_status = 'in_progress' OR c.latest_job_status = 'claimed'
+        )::int AS processing_count,
+        COUNT(*) FILTER (
+          WHERE (
+            c.bucket_status IN ('in_progress', 'waiting_for_ai_capacity', 'awaiting_approval', 'recovery_queue')
+            OR (c.bucket_status = 'open' AND COALESCE(c.latest_approval_status, '') <> 'rejected')
+          )
+        )::int AS pending_count,
         COUNT(*) FILTER (WHERE c.bucket_status = 'waiting_for_ai_capacity')::int AS waiting_count,
         COUNT(*) FILTER (WHERE c.bucket_status = 'recovery_queue')::int AS recovery_queue_count,
         MAX(c.period_end)::text AS latest_period_end
@@ -560,6 +658,10 @@ export async function requireAuthenticatedUser(request) {
     if (hdrEmail && hdrId) user = { userId: hdrId, email: hdrEmail };
   }
   if (!user || !user.email) {
+    const cookieEmail = verifyReviewerCookie(request.headers.get("cookie") || "");
+    if (cookieEmail) {
+      return { ok: true, actor: cookieEmail };
+    }
     return { ok: false, status: 401, error: "Authentication required to submit disputes." };
   }
   return { ok: true, actor: user.email };

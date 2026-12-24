@@ -1245,6 +1245,8 @@ export default function Home() {
               <p>{subtitles[view]}</p>
             </div>
           </div>
+          {view !== "investigations" && (
+            <>
           <section className="filter-bar" aria-label="Dataset filters">
             <label className="select-wrap">
               <span className="sr-only">Company scope</span>
@@ -1521,6 +1523,8 @@ export default function Home() {
               USD millions unless stated otherwise
             </span>
           </div>
+            </>
+          )}
           {activeJob && (
             <div
               className={

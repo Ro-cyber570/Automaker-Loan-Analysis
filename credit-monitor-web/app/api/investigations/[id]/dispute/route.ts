@@ -26,8 +26,8 @@ export async function POST(
     return Response.json({ error: "Database connection is not configured." }, { status: 503, headers });
   }
   let body: {
-    resolution_id?: number | null;
-    parent_id?: number | null;
+    resolution_id?: number | string | null;
+    parent_id?: number | string | null;
     reason?: string;
     supporting_evidence_refs?: string[];
   };
@@ -40,7 +40,10 @@ export async function POST(
   const refs = Array.isArray(body?.supporting_evidence_refs)
     ? body.supporting_evidence_refs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
     : [];
-  const parentId = Number.isInteger(body?.parent_id) ? Number(body.parent_id) : null;
+  const rawParent = body?.parent_id !== null && body?.parent_id !== undefined && body?.parent_id !== "" ? Number(body.parent_id) : null;
+  const parentId = rawParent !== null && Number.isInteger(rawParent) && rawParent > 0 ? rawParent : null;
+  const rawResId = body?.resolution_id !== null && body?.resolution_id !== undefined && body?.resolution_id !== "" ? Number(body.resolution_id) : null;
+  const resolutionId = rawResId !== null && Number.isInteger(rawResId) && rawResId > 0 ? rawResId : null;
   if (!reason) {
     return Response.json({ error: "Dispute reason or comment is required." }, { status: 400, headers });
   }
@@ -56,7 +59,7 @@ export async function POST(
   try {
     const result = await submitExceptionDispute(connection, {
       exceptionId: Number(id),
-      resolutionId: Number.isInteger(body?.resolution_id) ? Number(body.resolution_id) : null,
+      resolutionId,
       parentId,
       authorEmail: auth.actor,
       reason,

@@ -272,5 +272,20 @@ test("Company-level aggregation, recovery queue import, filtering and admin trig
   );
   assert.equal(unauthTrigger.status, 401);
 
+  // Granular status counts: abstained & verification-rejected must NOT be counted in pending_count
+  await db.exec(
+    "INSERT INTO public.exceptions (cik, accession, fiscal_year, fiscal_quarter, period_end, metric, source_run_id, investigation_status) VALUES ('0001534701', '0001534701-24-000104', 2024, 1, '2024-03-31', 'capex_ytd_usd_m', 100, 'open');" +
+    "INSERT INTO public.resolutions (exception_id, approval_status) SELECT id, 'rejected' FROM public.exceptions WHERE accession = '0001534701-24-000104';" +
+    "INSERT INTO public.exceptions (cik, accession, fiscal_year, fiscal_quarter, period_end, metric, source_run_id, investigation_status) VALUES ('0001534701', '0001534701-25-000006', 2025, 1, '2025-03-31', 'capex_ytd_usd_m', 100, 'abstained');"
+  );
+  const psxAll = await readCompanyInvestigations(null, { company: "PHILLIPS" }, poolAdapter);
+  assert.equal(psxAll.companies[0].rejected_count, 1);
+  assert.equal(psxAll.companies[0].insufficient_evidence_count, 1);
+  assert.equal(psxAll.companies[0].pending_count, 1); // only the un-imported recovery_queue item
+  const psxRej = await readCompanyInvestigations(null, { status: "verification_rejected" }, poolAdapter);
+  assert.equal(psxRej.companies.length, 1);
+  const psxInsuff = await readCompanyInvestigations(null, { status: "insufficient_evidence" }, poolAdapter);
+  assert.equal(psxInsuff.companies.length, 1);
+
   await db.close();
 });
