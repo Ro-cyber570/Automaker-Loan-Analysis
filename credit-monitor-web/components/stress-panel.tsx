@@ -4,6 +4,12 @@ import { useEffect, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { companies, money, normalizeRows, shortName, type Row } from "../lib/financials";
 import { projectCashShortfall, type StressAssumptions } from "../lib/stress";
+import {
+  readSessionJson,
+  readUrlParams,
+  writeSessionJson,
+  writeUrlParams,
+} from "../lib/ui-state";
 
 const controls = [
   { key: "ocfShockPct", label: "Operating cash flow shock", min: -50, max: 0, step: 1, unit: "%" },
@@ -23,11 +29,45 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
     ocfShockPct: -20, capexFloorPct: 100, rateShockBps: 200, rolloverPct: 75,
   });
   const [date, setDate] = useState("");
+  const [selectedCik, setSelectedCik] = useState("");
+  const [stressHydrated, setStressHydrated] = useState(false);
+  const [stressDetails, setStressDetails] = useState<{ how: boolean; sources: boolean; limited: boolean }>({
+    how: false,
+    sources: false,
+    limited: true,
+  });
   useEffect(() => {
     const today = new Date();
     setDate(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`);
+    const savedAssumptions = readSessionJson<StressAssumptions | null>("fs:stress:assumptions", null);
+    if (savedAssumptions && Number.isFinite(savedAssumptions.ocfShockPct)) {
+      setAssumptions(savedAssumptions);
+    }
+    const savedDetails = readSessionJson<{ how?: boolean; sources?: boolean; limited?: boolean } | null>("fs:stress:details", null);
+    if (savedDetails) {
+      setStressDetails({
+        how: Boolean(savedDetails.how),
+        sources: Boolean(savedDetails.sources),
+        limited: savedDetails.limited ?? true,
+      });
+    }
+    const cikFromUrl = readUrlParams().get("s_cik") || "";
+    if (cikFromUrl) setSelectedCik(cikFromUrl);
+    setStressHydrated(true);
+    const onPopState = () => {
+      setSelectedCik(readUrlParams().get("s_cik") || "");
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   }, []);
-  const [selectedCik, setSelectedCik] = useState("");
+  useEffect(() => {
+    if (!stressHydrated) return;
+    writeSessionJson("fs:stress:assumptions", assumptions);
+  }, [stressHydrated, assumptions]);
+  useEffect(() => {
+    if (!stressHydrated) return;
+    writeSessionJson("fs:stress:details", stressDetails);
+  }, [stressHydrated, stressDetails]);
   const [historyResult, setHistoryResult] = useState<{ date: string; rows: Row[] } | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -69,7 +109,13 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
     <section className="panel stress-panel" aria-labelledby="stress-title">
       <h2 id="stress-title">Projected 12-Month Cash Shortfall</h2>
       <p>Estimates whether cash on hand and the past year’s operating cash flow can cover capital spending and debt due over the next 12 months. Adjust the sliders to test lower cash flow, higher refinancing costs, or less debt rollover. Any projected cash deficit is the shortfall.</p>
-      <details>
+      <details
+        open={stressDetails.how}
+        onToggle={(e) => {
+          const open = (e.currentTarget as HTMLDetailsElement).open;
+          setStressDetails((d) => (d.how === open ? d : { ...d, how: open }));
+        }}
+      >
         <summary>How the simulation works</summary>
         <p>We start with cash from the latest balance sheet and operating cash flow from the last four fiscal quarters. The cash flow shock reduces positive cash flow or increases cash burn. The CapEx slider sets spending as a share of the past year’s CapEx.</p>
         <p>Debt that rolls over stays outstanding and incurs one year of additional interest at the rate shock you enter. The remaining current debt is repaid in cash. We subtract spending, repayments, and additional interest from starting cash plus stressed operating cash flow. A negative balance is the projected shortfall. The model assumes no other funding or cash movements.</p>
@@ -109,7 +155,7 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
                     <ReferenceLine x={0} stroke="var(--chart-zero)" />
                     <Tooltip formatter={(value) => [money(Number(value)), "Projected ending cash"]} />
                     <Bar dataKey="closingCash" name="Projected ending cash" isAnimationActive={false}>
-                      {chart.map((item) => <Cell key={item.cik} cursor="pointer" onClick={() => setSelectedCik(item.cik)}
+                      {chart.map((item) => <Cell key={item.cik} cursor="pointer" onClick={() => { setSelectedCik(item.cik); writeUrlParams({ s_cik: item.cik }); }}
                         fill={item.closingCash < 0 ? "var(--text-red, #b44339)" : "var(--chart-primary)"} />)}
                     </Bar>
                   </BarChart>
@@ -119,7 +165,7 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
                 <section aria-labelledby="scenario-detail">
                   <h3 id="scenario-detail">What drives the result?</h3>
                   <label>Company{" "}
-                    <select value={selected.row.cik} onChange={(event) => setSelectedCik(event.target.value)}>
+                    <select value={selected.row.cik} onChange={(event) => { const next = event.target.value; setSelectedCik(next); writeUrlParams({ s_cik: next || null }); }}>
                       {covered.map(({ row }) => <option key={row.cik} value={row.cik}>{shortName(row.company)}</option>)}
                     </select>
                   </label>
@@ -142,7 +188,13 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
                       </tbody>
                     </table>
                   </div>
-                  <details>
+                  <details
+                    open={stressDetails.sources}
+                    onToggle={(e) => {
+                      const open = (e.currentTarget as HTMLDetailsElement).open;
+                      setStressDetails((d) => (d.sources === open ? d : { ...d, sources: open }));
+                    }}
+                  >
                     <summary>Source filings</summary>
                     <p>Starting cash and current debt come from the <a href={selected.row.filing_url} target="_blank" rel="noreferrer">latest quarter in the scenario</a>.
                       {" "}{selected.row.cash_source_tag} / {selected.row.debt_source_tags}</p>
@@ -172,7 +224,13 @@ export function StressPanel({ latest, history, selectHistorical, canReplay, focu
             </>
           ) : <p>{limited.length ? "No companies have enough verified inputs for this scenario." : "No filings match this selection."}</p>}
           {limited.length > 0 && (
-            <details open>
+            <details
+              open={stressDetails.limited}
+              onToggle={(e) => {
+                const open = (e.currentTarget as HTMLDetailsElement).open;
+                setStressDetails((d) => (d.limited === open ? d : { ...d, limited: open }));
+              }}
+            >
               <summary>Coverage-Limited ({limited.length})</summary>
               <ul>{limited.map(({ row, issues }) => (
                 <li key={row.cik}>{companyEvidence(row)}

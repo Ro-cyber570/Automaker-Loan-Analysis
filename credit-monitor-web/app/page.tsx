@@ -81,6 +81,14 @@ import {
 } from "../lib/financials";
 import { StressPanel } from "../components/stress-panel";
 import { InvestigationsPanel } from "../components/investigations-panel";
+import {
+  readSessionJson,
+  readUrlParams,
+  restoreScrollPosition,
+  saveScrollPosition,
+  writeSessionJson,
+  writeUrlParams,
+} from "../lib/ui-state";
 const colors = [
   "var(--chart-primary)",
   "var(--chart-secondary)",
@@ -156,13 +164,12 @@ export default function Home() {
   const [data, setData] = useState<Dataset | null>(null),
     [error, setError] = useState(""),
     [loading, setLoading] = useState(true),
-    [view, setView] = useState<View>("overview");
-  useEffect(() => {
-    const v = new URLSearchParams(window.location.search).get("view");
-    if (v === "overview" || v === "companies" || v === "quality" || v === "investigations" || v === "sources") {
-      setView(v);
-    }
-  }, []);
+    [view, setView] = useState<View>("overview"),
+    [pageHydrated, setPageHydrated] = useState(false);
+  const pendingFocusRef = useRef<string | null>(null);
+  const skipYearResetRef = useRef(true);
+  const prevScopeSigRef = useRef<string>("");
+  const pageScrollRestoredForRef = useRef<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]),
     [startYear, setStart] = useState<number | null>(null),
     [endYear, setEnd] = useState<number | null>(null),
@@ -364,6 +371,66 @@ export default function Home() {
       if (showSpinner) setHistoryLoading(false);
     }
   }
+  const applyPageUrlState = useCallback((rowsForFocus?: Row[] | null) => {
+    const params = readUrlParams();
+    const rawView = params.get("view");
+    const nextView: View =
+      rawView === "overview" ||
+      rawView === "companies" ||
+      rawView === "quality" ||
+      rawView === "investigations" ||
+      rawView === "sources"
+        ? rawView
+        : "overview";
+    setView(nextView);
+
+    const rawScope = params.get("d_scope");
+    const nextScope: CompanyScope | null =
+      rawScope === "peers" || rawScope === "all" || rawScope === "watchlist" ? rawScope : null;
+    setCompanyScope(nextScope);
+
+    const rawCiks = params.get("d_ciks");
+    if (rawCiks !== null) {
+      const parsedCiks = rawCiks.split(",").map((s) => s.trim()).filter(Boolean);
+      setSelected(parsedCiks);
+    }
+
+    const rawSics = params.get("d_sics");
+    setIndustrySics(rawSics !== null ? (rawSics ? rawSics.split(",").map((s) => s.trim()).filter(Boolean) : []) : null);
+
+    const rawStart = params.get("d_start");
+    const parsedStart = rawStart && /^\d{4}$/.test(rawStart) ? Number(rawStart) : null;
+    const rawEnd = params.get("d_end");
+    const parsedEnd = rawEnd && /^\d{4}$/.test(rawEnd) ? Number(rawEnd) : null;
+    skipYearResetRef.current = true;
+    setStart(parsedStart);
+    setEnd(parsedEnd);
+
+    const rawMetric = params.get("d_metric") as DashboardMetric | null;
+    const validMetrics = new Set<string>(Object.keys(dashboardMetrics));
+    setMetric(rawMetric && validMetrics.has(rawMetric) ? rawMetric : "cash_usd_m");
+
+    setStripCaptive(params.get("d_captive") === "1");
+
+    const rawSort = params.get("d_sort");
+    setSort(rawSort === "review" || rawSort === "name" || rawSort === "revenue" ? rawSort : "review");
+
+    setSearch(params.get("d_search") || "");
+
+    const rawFocus = params.get("d_focus");
+    pendingFocusRef.current = rawFocus;
+    if (!rawFocus) {
+      setFocused(null);
+    } else if (rowsForFocus && rowsForFocus.length > 0) {
+      const match = rowsForFocus.find((r) => `${r.cik}:${r.accession}` === rawFocus) || null;
+      setFocused(match);
+      if (!match) {
+        pendingFocusRef.current = null;
+        writeUrlParams({ d_focus: null }, { replace: true });
+      }
+    }
+  }, []);
+
   useEffect(() => {
     readData();
     refreshWorkflowHistory();
@@ -374,7 +441,20 @@ export default function Home() {
       if (Array.isArray(saved) && saved.every((x) => typeof x === "string"))
         setSelected(saved);
     } catch {}
-  }, []);
+    setShowTimeBrush(readSessionJson<boolean>("fs:page:time-brush", false));
+    setShowAllPeers(readSessionJson<boolean>("fs:page:all-peers", false));
+    applyPageUrlState();
+    setPageHydrated(true);
+  }, [applyPageUrlState]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      pageScrollRestoredForRef.current = null;
+      applyPageUrlState(data?.rows);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [applyPageUrlState, data]);
   useEffect(() => {
     const close = (e: MouseEvent) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target as Node))
@@ -610,7 +690,97 @@ export default function Home() {
     () => [...new Set(selectCompanyRows(all).map((r) => r.fiscal_year))].sort((a, b) => a - b),
     [all, selectCompanyRows]
   );
-  useEffect(() => { setStart(null); setEnd(null); }, [companyScope, selected, industrySics]);
+  useEffect(() => {
+    if (!pageHydrated) return;
+    const sig = `${companyScope}|${selected.join(",")}|${industrySics === null ? "all" : industrySics.join(",")}`;
+    if (skipYearResetRef.current) {
+      skipYearResetRef.current = false;
+      prevScopeSigRef.current = sig;
+      return;
+    }
+    if (prevScopeSigRef.current !== sig) {
+      prevScopeSigRef.current = sig;
+      setStart(null);
+      setEnd(null);
+    }
+  }, [pageHydrated, companyScope, selected, industrySics]);
+
+  // Restore focused row & scroll position after data finishes loading
+  useEffect(() => {
+    if (!pageHydrated || loading || !data) return;
+    if (pendingFocusRef.current) {
+      const target = pendingFocusRef.current;
+      pendingFocusRef.current = null;
+      const match = data.rows.find((r) => `${r.cik}:${r.accession}` === target) || null;
+      if (match) {
+        setFocused(match);
+      } else {
+        writeUrlParams({ d_focus: null }, { replace: true });
+      }
+    }
+    if (view !== "investigations" && pageScrollRestoredForRef.current !== view) {
+      pageScrollRestoredForRef.current = view;
+      return restoreScrollPosition(`fs:page:scroll:${view}`);
+    }
+  }, [pageHydrated, loading, data, view]);
+
+  // Save window scroll per non-investigation view
+  useEffect(() => {
+    if (!pageHydrated || view === "investigations") return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onScroll = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => saveScrollPosition(`fs:page:scroll:${view}`), 120);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (timer) clearTimeout(timer);
+    };
+  }, [pageHydrated, view]);
+
+  // Persist sessionStorage toggles
+  useEffect(() => {
+    if (!pageHydrated) return;
+    writeSessionJson("fs:page:time-brush", showTimeBrush);
+  }, [pageHydrated, showTimeBrush]);
+
+  useEffect(() => {
+    if (!pageHydrated) return;
+    writeSessionJson("fs:page:all-peers", showAllPeers);
+  }, [pageHydrated, showAllPeers]);
+
+  // Sync dashboard filter/sort/focus state to URL query parameters
+  useEffect(() => {
+    if (!pageHydrated) return;
+    writeUrlParams(
+      {
+        d_scope: selectedScope,
+        d_ciks: selectedScope === "watchlist" && selected.length ? selected.join(",") : null,
+        d_sics: industrySics !== null ? industrySics.join(",") : null,
+        d_start: startYear,
+        d_end: endYear,
+        d_metric: metric !== "cash_usd_m" ? metric : null,
+        d_captive: stripCaptive ? "1" : null,
+        d_sort: sort !== "review" ? sort : null,
+        d_search: search.trim() ? search.trim() : null,
+        d_focus: focused ? `${focused.cik}:${focused.accession}` : null,
+      },
+      { replace: true }
+    );
+  }, [
+    pageHydrated,
+    selectedScope,
+    selected,
+    industrySics,
+    startYear,
+    endYear,
+    metric,
+    stripCaptive,
+    sort,
+    search,
+    focused,
+  ]);
   const rangeCompanies = useMemo(() => companies(selectCompanyRows(all)), [all, selectCompanyRows]);
   const start = startYear ?? years[0] ?? 0;
   const end = endYear ?? years.at(-1) ?? 0;
@@ -829,6 +999,19 @@ export default function Home() {
     setEnd(null);
     setShowAllPeers(false);
     setSearch("");
+    setSort("review");
+    setStripCaptive(false);
+    writeUrlParams({
+      d_scope: null,
+      d_ciks: null,
+      d_sics: null,
+      d_start: null,
+      d_end: null,
+      d_metric: null,
+      d_captive: null,
+      d_sort: null,
+      d_search: null,
+    });
   };
   const exportData = () => {
     const url = URL.createObjectURL(
@@ -1027,8 +1210,26 @@ export default function Home() {
     setIngestOpen(true);
   }
   const navigate = (v: View) => {
+    pageScrollRestoredForRef.current = null;
     setView(v);
     setMobile(false);
+    if (v === "investigations") {
+      writeUrlParams({ view: "investigations" });
+    } else {
+      writeUrlParams({
+        view: v === "overview" ? null : v,
+        company: null,
+        sector: null,
+        metric: null,
+        status: null,
+        period: null,
+        sort: null,
+        dir: null,
+        page: null,
+        cik: null,
+        inv: null,
+      });
+    }
   };
   const showTip = (label: string) => (e: React.MouseEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();

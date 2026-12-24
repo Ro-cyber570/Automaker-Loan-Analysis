@@ -16,6 +16,14 @@ import {
   X,
 } from "lucide-react";
 import { money } from "../lib/financials";
+import {
+  readSessionJson,
+  readUrlParams,
+  restoreScrollPosition,
+  saveScrollPosition,
+  writeSessionJson,
+  writeUrlParams,
+} from "../lib/ui-state";
 
 type CompanySummary = {
   cik: string;
@@ -207,6 +215,33 @@ const GRANULAR_STATUS_META: Record<
 
 const PAGE_SIZE = 15;
 
+const VALID_SORT_KEYS = new Set<SortKey>([
+  "company",
+  "total_issues",
+  "verified",
+  "confirmed",
+  "partial",
+  "insufficient",
+  "rejected",
+  "pending",
+]);
+const VALID_STATUS_FILTERS = new Set<string>([
+  "verified",
+  "confirmed",
+  "partial",
+  "insufficient_evidence",
+  "verification_rejected",
+  "queued",
+  "processing",
+  "waiting_for_ai_capacity",
+]);
+const VALID_METRIC_FILTERS = new Set<string>(["current_debt_usd_m", "capex_ytd_usd_m"]);
+const SS_ADV_FILTERS = "fs:inv:advanced-filters";
+const SS_TECH_DETAILS = "fs:inv:tech-details";
+const SS_DISPUTE_OPEN = "fs:inv:dispute-open";
+const SS_LIST_SCROLL = "fs:inv:scroll";
+const ssDetailScroll = (cik: string) => `fs:inv:detail-scroll:${cik}`;
+
 const toNum = (v: number | string | null | undefined): number | null => {
   if (v === null || v === undefined || v === "") return null;
   const n = Number(v);
@@ -292,9 +327,12 @@ export function InvestigationsPanel() {
   const [page, setPage] = useState(1);
 
   const [selectedCik, setSelectedCik] = useState<string | null>(null);
+  const [selectedExceptionId, setSelectedExceptionId] = useState<number | null>(null);
   const [detail, setDetail] = useState<CompanyDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionMsg, setActionMsg] = useState("");
+  const [urlHydrated, setUrlHydrated] = useState(false);
+  const [expandedTechIds, setExpandedTechIds] = useState<Record<number, boolean>>({});
 
   const [isAdmin, setIsAdmin] = useState(false);
 
@@ -306,6 +344,9 @@ export function InvestigationsPanel() {
 
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const detailPanelRef = useRef<HTMLElement | null>(null);
+  const listScrollRestoredRef = useRef(false);
+  const detailScrollRestoredForRef = useRef<string | null>(null);
 
   const loadCompanies = useCallback(async () => {
     setLoading(true);
@@ -323,7 +364,6 @@ export function InvestigationsPanel() {
       setCompanies(data.companies || []);
       setIsAdmin(Boolean(data.is_admin));
       if (Array.isArray(data.sectors)) setSectors(data.sectors);
-      setPage(1);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load company investigations.");
     } finally {
@@ -335,27 +375,128 @@ export function InvestigationsPanel() {
     setDetailLoading(true);
     setActionMsg("");
     try {
-      const res = await fetch(`/api/investigations/companies/${cik}`, { cache: "no-store" });
+      const res = await fetch(`/api/investigations/companies/${encodeURIComponent(cik)}`, { cache: "no-store" });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to load company details.");
+      if (!res.ok || !data?.company) {
+        throw new Error(data?.error || "Company investigation not found.");
+      }
       setDetail(data);
     } catch (e) {
-      setActionMsg(e instanceof Error ? e.message : "Failed to load company details.");
+      setDetail(null);
+      setSelectedCik(null);
+      setSelectedExceptionId(null);
+      setDisputeOpenFor(null);
+      writeUrlParams({ cik: null, inv: null }, { replace: true });
+      setActionMsg(
+        e instanceof Error && /not found/i.test(e.message)
+          ? `Company selection (${cik}) is no longer available and was cleared.`
+          : e instanceof Error
+            ? e.message
+            : "Failed to load company details."
+      );
     } finally {
       setDetailLoading(false);
     }
   }, []);
 
+  const applyUrlState = useCallback(
+    (loadDetailIfChanged: boolean) => {
+      const params = readUrlParams();
+      const nextCompany = params.get("company") || "";
+      const nextSector = params.get("sector") || "";
+      const rawMetric = params.get("metric") || "";
+      const nextMetric = VALID_METRIC_FILTERS.has(rawMetric) ? rawMetric : "";
+      const rawStatus = params.get("status") || "";
+      const nextStatus = VALID_STATUS_FILTERS.has(rawStatus) ? rawStatus : "";
+      const rawPeriod = params.get("period") || "";
+      const nextPeriod = /^\d{4}$/.test(rawPeriod) ? rawPeriod : "";
+
+      const rawSort = (params.get("sort") || "") as SortKey;
+      const nextSort: SortKey = VALID_SORT_KEYS.has(rawSort) ? rawSort : "pending";
+      const rawDir = params.get("dir");
+      const nextDir: "asc" | "desc" = rawDir === "asc" || rawDir === "desc" ? rawDir : nextSort === "company" ? "asc" : "desc";
+      const rawPage = Number(params.get("page") || "1");
+      const nextPage = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+
+      const rawCik = (params.get("cik") || "").trim();
+      const nextCik = /^\d{4,12}$/.test(rawCik) ? rawCik : null;
+      const rawInv = params.get("inv");
+      const parsedInv = rawInv ? Number(rawInv) : NaN;
+      const nextInv = Number.isInteger(parsedInv) && parsedInv > 0 ? parsedInv : null;
+
+      setCompanyFilter(nextCompany);
+      setSectorFilter(nextSector);
+      setMetricFilter(nextMetric);
+      setStatusFilter(nextStatus);
+      setPeriodFilter(nextPeriod);
+      setSortKey(nextSort);
+      setSortDir(nextDir);
+      setPage(nextPage);
+      setSelectedCik(nextCik);
+      setSelectedExceptionId(nextInv);
+
+      // Clean any invalid query params in place
+      writeUrlParams(
+        {
+          company: nextCompany || null,
+          sector: nextSector || null,
+          metric: nextMetric || null,
+          status: nextStatus || null,
+          period: nextPeriod || null,
+          sort: nextSort === "pending" ? null : nextSort,
+          dir: nextSort === "pending" && nextDir === "desc" ? null : nextDir,
+          page: nextPage > 1 ? nextPage : null,
+          cik: nextCik,
+          inv: nextCik ? nextInv : null,
+        },
+        { replace: true }
+      );
+
+      if (loadDetailIfChanged) {
+        if (nextCik) {
+          void loadCompanyDetail(nextCik);
+        } else {
+          setDetail(null);
+        }
+      }
+    },
+    [loadCompanyDetail]
+  );
+
+  // Hydrate URL & sessionStorage once on mount
   useEffect(() => {
+    setShowAdvancedFilters(readSessionJson<boolean>(SS_ADV_FILTERS, false));
+    setExpandedTechIds(readSessionJson<Record<number, boolean>>(SS_TECH_DETAILS, {}));
+    setDisputeOpenFor(readSessionJson<number | null>(SS_DISPUTE_OPEN, null));
+    applyUrlState(true);
+    setUrlHydrated(true);
+  }, [applyUrlState]);
+
+  // Support browser back/forward navigation
+  useEffect(() => {
+    const onPopState = () => {
+      applyUrlState(true);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [applyUrlState]);
+
+  useEffect(() => {
+    if (!urlHydrated) return;
     void loadCompanies();
-  }, [loadCompanies]);
+  }, [urlHydrated, loadCompanies]);
 
   const closeDetail = useCallback(() => {
+    const closingCik = selectedCik;
     setSelectedCik(null);
+    setSelectedExceptionId(null);
     setDetail(null);
     setDisputeOpenFor(null);
+    writeSessionJson(SS_DISPUTE_OPEN, null);
+    if (closingCik) writeSessionJson(ssDetailScroll(closingCik), null);
+    writeUrlParams({ cik: null, inv: null });
     lastTriggerRef.current?.focus();
-  }, []);
+  }, [selectedCik]);
 
   useEffect(() => {
     if (!selectedCik) return;
@@ -378,9 +519,19 @@ export function InvestigationsPanel() {
       return;
     }
     if (triggerBtn) lastTriggerRef.current = triggerBtn;
+    detailScrollRestoredForRef.current = null;
     setSelectedCik(cik);
+    setSelectedExceptionId(null);
     setDisputeOpenFor(null);
+    writeSessionJson(SS_DISPUTE_OPEN, null);
+    writeUrlParams({ cik, inv: null });
     void loadCompanyDetail(cik);
+  };
+
+  const selectInvestigation = (exId: number) => {
+    const next = selectedExceptionId === exId ? null : exId;
+    setSelectedExceptionId(next);
+    writeUrlParams({ inv: next });
   };
 
   const triggerCompanyInvestigation = async (cik: string) => {
@@ -466,6 +617,15 @@ export function InvestigationsPanel() {
     setMetricFilter("");
     setStatusFilter("");
     setPeriodFilter("");
+    setPage(1);
+    writeUrlParams({
+      company: null,
+      sector: null,
+      metric: null,
+      status: null,
+      period: null,
+      page: null,
+    });
   };
 
   const hasActiveFilters = Boolean(
@@ -513,13 +673,22 @@ export function InvestigationsPanel() {
   }, [companies]);
 
   const toggleSort = (key: SortKey) => {
+    let nextKey = sortKey;
+    let nextDir = sortDir;
     if (sortKey === key) {
-      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+      nextDir = sortDir === "asc" ? "desc" : "asc";
     } else {
-      setSortKey(key);
-      setSortDir(key === "company" ? "asc" : "desc");
+      nextKey = key;
+      nextDir = key === "company" ? "asc" : "desc";
     }
+    setSortKey(nextKey);
+    setSortDir(nextDir);
     setPage(1);
+    writeUrlParams({
+      sort: nextKey === "pending" ? null : nextKey,
+      dir: nextKey === "pending" && nextDir === "desc" ? null : nextDir,
+      page: null,
+    });
   };
 
   const sortedCompanies = useMemo(() => {
@@ -544,7 +713,98 @@ export function InvestigationsPanel() {
   }, [companies, sortKey, sortDir]);
 
   const totalPages = Math.max(1, Math.ceil(sortedCompanies.length / PAGE_SIZE));
-  const pagedCompanies = sortedCompanies.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const clampedPage = Math.min(page, totalPages);
+  const pagedCompanies = sortedCompanies.slice((clampedPage - 1) * PAGE_SIZE, clampedPage * PAGE_SIZE);
+
+  // Clamp stale/out-of-range page after companies finish loading
+  useEffect(() => {
+    if (!urlHydrated || loading) return;
+    if (page > totalPages) {
+      setPage(totalPages);
+      writeUrlParams({ page: totalPages > 1 ? totalPages : null }, { replace: true });
+    }
+  }, [urlHydrated, loading, page, totalPages]);
+
+  // Save window scroll position & restore after companies finish loading
+  useEffect(() => {
+    if (!urlHydrated) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onScroll = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => saveScrollPosition(SS_LIST_SCROLL), 120);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (timer) clearTimeout(timer);
+    };
+  }, [urlHydrated]);
+
+  useEffect(() => {
+    if (!urlHydrated || loading || companies.length === 0 || listScrollRestoredRef.current) return;
+    listScrollRestoredRef.current = true;
+    return restoreScrollPosition(SS_LIST_SCROLL);
+  }, [urlHydrated, loading, companies.length]);
+
+  // Validate selectedCik, selectedExceptionId & restore detail scroll / focused investigation after detail loads
+  useEffect(() => {
+    if (!urlHydrated || detailLoading || !selectedCik || !detail) return;
+    const exceptions = detail.exceptions || [];
+    const recovery = detail.recovery_items || [];
+    if (
+      !loading &&
+      exceptions.length === 0 &&
+      recovery.length === 0 &&
+      !companies.some((c) => c.cik === selectedCik)
+    ) {
+      const staleCik = selectedCik;
+      setDetail(null);
+      setSelectedCik(null);
+      setSelectedExceptionId(null);
+      setDisputeOpenFor(null);
+      writeSessionJson(SS_DISPUTE_OPEN, null);
+      writeUrlParams({ cik: null, inv: null }, { replace: true });
+      setActionMsg(`Company selection (${staleCik}) is no longer available and was cleared.`);
+      return;
+    }
+    if (selectedExceptionId !== null && !exceptions.some((ex) => Number(ex.id) === selectedExceptionId)) {
+      setSelectedExceptionId(null);
+      writeUrlParams({ inv: null }, { replace: true });
+    }
+    if (disputeOpenFor !== null && !exceptions.some((ex) => Number(ex.id) === disputeOpenFor)) {
+      setDisputeOpenFor(null);
+      writeSessionJson(SS_DISPUTE_OPEN, null);
+    }
+    if (detailScrollRestoredForRef.current === selectedCik) return;
+    detailScrollRestoredForRef.current = selectedCik;
+
+    if (selectedExceptionId !== null && exceptions.some((ex) => Number(ex.id) === selectedExceptionId)) {
+      const raf = window.requestAnimationFrame(() => {
+        document.getElementById(`inv-ex-${selectedExceptionId}`)?.scrollIntoView({
+          block: "nearest",
+          behavior: "auto",
+        });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return restoreScrollPosition(ssDetailScroll(selectedCik), detailPanelRef.current);
+  }, [urlHydrated, detailLoading, selectedCik, detail, selectedExceptionId, disputeOpenFor]);
+
+  // Persist sessionStorage for advanced filters, expanded tech details, and open dispute form
+  useEffect(() => {
+    if (!urlHydrated) return;
+    writeSessionJson(SS_ADV_FILTERS, showAdvancedFilters);
+  }, [urlHydrated, showAdvancedFilters]);
+
+  useEffect(() => {
+    if (!urlHydrated) return;
+    writeSessionJson(SS_TECH_DETAILS, expandedTechIds);
+  }, [urlHydrated, expandedTechIds]);
+
+  useEffect(() => {
+    if (!urlHydrated) return;
+    writeSessionJson(SS_DISPUTE_OPEN, disputeOpenFor);
+  }, [urlHydrated, disputeOpenFor]);
 
   const groupedByMetric = useMemo(() => {
     if (!detail) return [];
@@ -605,7 +865,12 @@ export function InvestigationsPanel() {
               type="button"
               className={`inv-status-chip ${active ? "is-active" : ""}`}
               aria-pressed={active}
-              onClick={() => setStatusFilter(active ? "" : chip.key)}
+              onClick={() => {
+                const next = active ? "" : chip.key;
+                setStatusFilter(next);
+                setPage(1);
+                writeUrlParams({ status: next || null, page: null });
+              }}
               style={
                 active
                   ? { background: tone.fg, color: "#ffffff", borderColor: tone.fg }
@@ -628,14 +893,24 @@ export function InvestigationsPanel() {
               type="text"
               placeholder="Search company or CIK..."
               value={companyFilter}
-              onChange={(e) => setCompanyFilter(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setCompanyFilter(next);
+                setPage(1);
+                writeUrlParams({ company: next.trim() || null, page: null }, { replace: true });
+              }}
               aria-label="Search company or CIK"
             />
           </label>
 
           <select
             value={sectorFilter}
-            onChange={(e) => setSectorFilter(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setSectorFilter(next);
+              setPage(1);
+              writeUrlParams({ sector: next || null, page: null });
+            }}
             aria-label="Filter by sector"
           >
             <option value="">All sectors</option>
@@ -648,7 +923,12 @@ export function InvestigationsPanel() {
 
           <select
             value={metricFilter}
-            onChange={(e) => setMetricFilter(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setMetricFilter(next);
+              setPage(1);
+              writeUrlParams({ metric: next || null, page: null });
+            }}
             aria-label="Filter by metric"
           >
             <option value="">All metrics</option>
@@ -658,7 +938,12 @@ export function InvestigationsPanel() {
 
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setStatusFilter(next);
+              setPage(1);
+              writeUrlParams({ status: next || null, page: null });
+            }}
             aria-label="Filter by investigation status"
           >
             <option value="">All statuses</option>
@@ -706,7 +991,12 @@ export function InvestigationsPanel() {
             <span>Reporting year</span>
             <select
               value={periodFilter}
-              onChange={(e) => setPeriodFilter(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPeriodFilter(next);
+                setPage(1);
+                writeUrlParams({ period: next || null, page: null });
+              }}
               aria-label="Filter by reporting year"
             >
               <option value="">All reporting periods</option>
@@ -843,22 +1133,30 @@ export function InvestigationsPanel() {
           {totalPages > 1 && (
             <div className="inv-pagination" role="navigation" aria-label="Company table pagination">
               <span className="muted" style={{ fontSize: "0.82rem" }}>
-                Page {page} of {totalPages} ({sortedCompanies.length} companies)
+                Page {clampedPage} of {totalPages} ({sortedCompanies.length} companies)
               </span>
               <div style={{ display: "flex", gap: "0.4rem" }}>
                 <button
                   type="button"
                   className="ghost-btn"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={clampedPage <= 1}
+                  onClick={() => {
+                    const next = Math.max(1, clampedPage - 1);
+                    setPage(next);
+                    writeUrlParams({ page: next > 1 ? next : null });
+                  }}
                 >
                   <ChevronLeft size={14} /> Prev
                 </button>
                 <button
                   type="button"
                   className="ghost-btn"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={clampedPage >= totalPages}
+                  onClick={() => {
+                    const next = Math.min(totalPages, clampedPage + 1);
+                    setPage(next);
+                    writeUrlParams({ page: next > 1 ? next : null });
+                  }}
                 >
                   Next <ChevronRight size={14} />
                 </button>
@@ -869,7 +1167,13 @@ export function InvestigationsPanel() {
 
         {/* Closable Master-Detail Side Panel */}
         {selectedCik && (
-          <aside className="inv-detail-panel" role="region" aria-label="Company investigation details">
+          <aside
+            ref={detailPanelRef}
+            onScroll={() => saveScrollPosition(ssDetailScroll(selectedCik), detailPanelRef.current)}
+            className="inv-detail-panel"
+            role="region"
+            aria-label="Company investigation details"
+          >
             <div className="inv-detail-header">
               <div>
                 <h3 style={{ margin: 0 }}>{detail?.company.company || selectedCik}</h3>
@@ -924,12 +1228,28 @@ export function InvestigationsPanel() {
                             : null;
 
                       return (
-                        <article key={ex.id} className="inv-finding-card">
+                        <article
+                          key={ex.id}
+                          id={`inv-ex-${ex.id}`}
+                          className={`inv-finding-card ${selectedExceptionId === Number(ex.id) ? "is-selected" : ""}`}
+                          style={
+                            selectedExceptionId === Number(ex.id)
+                              ? { borderColor: "var(--accent, #2563eb)", boxShadow: "0 0 0 2px rgba(37,99,235,0.16)" }
+                              : undefined
+                          }
+                        >
                           <div className="inv-finding-top">
                             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                              <strong>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                style={{ padding: "0.15rem 0.45rem", fontWeight: 700 }}
+                                aria-pressed={selectedExceptionId === Number(ex.id)}
+                                onClick={() => selectInvestigation(Number(ex.id))}
+                                title="Select / link this investigation"
+                              >
                                 FY{ex.fiscal_year ?? ex.period_end.slice(0, 4)} Q{ex.fiscal_quarter ?? "?"}
-                              </strong>
+                              </button>
                               <span className="muted" style={{ fontSize: "0.82rem" }}>
                                 {ex.period_end}
                               </span>
@@ -1043,19 +1363,25 @@ export function InvestigationsPanel() {
                             <button
                               type="button"
                               className="ghost-btn inv-dispute-btn"
-                              onClick={() =>
-                                setDisputeOpenFor(disputeOpenFor === ex.id ? null : ex.id)
-                              }
+                              onClick={() => {
+                                const exId = Number(ex.id);
+                                const next = disputeOpenFor === exId ? null : exId;
+                                setDisputeOpenFor(next);
+                                if (next !== null) {
+                                  setSelectedExceptionId(exId);
+                                  writeUrlParams({ inv: exId });
+                                }
+                              }}
                             >
                               <MessageSquareWarning size={14} />
-                              {disputeOpenFor === ex.id ? "Cancel" : "Discuss / challenge"}
+                              {disputeOpenFor === Number(ex.id) ? "Cancel" : "Discuss / challenge"}
                             </button>
 
                             <p className="muted" style={{ fontSize: "0.78rem", margin: "0.35rem 0 0" }}>
                               Visitor comments and AI verification responses are processed once daily.
                             </p>
 
-                            {disputeOpenFor === ex.id && (
+                            {disputeOpenFor === Number(ex.id) && (
                               <div className="inv-dispute-form">
                                 <textarea
                                   rows={2}
@@ -1115,7 +1441,17 @@ export function InvestigationsPanel() {
                             )}
                           </div>
 
-                          <details className="inv-tech-details">
+                          <details
+                            className="inv-tech-details"
+                            open={Boolean(expandedTechIds[ex.id])}
+                            onToggle={(e) => {
+                              const isOpen = (e.currentTarget as HTMLDetailsElement).open;
+                              setExpandedTechIds((prev) => {
+                                if (Boolean(prev[ex.id]) === isOpen) return prev;
+                                return { ...prev, [ex.id]: isOpen };
+                              });
+                            }}
+                          >
                             <summary className="muted">
                               Advanced technical details (IDs, rule version, job logs &amp; audit history)
                             </summary>
