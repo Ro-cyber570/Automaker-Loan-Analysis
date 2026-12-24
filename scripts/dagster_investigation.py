@@ -98,46 +98,52 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
     agent = _load_sec_user_agent()
     raw = sf.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{norm_cik}.json", agent)
     payload = json.loads(raw.decode("utf-8"))
-    us_gaap = payload.get("facts", {}).get("us-gaap", {})
+    all_ns = payload.get("facts", {})
     lines: list[dict[str, Any]] = []
     facts: dict[str, list[str]] = {}
-    for tag, meta in us_gaap.items():
-        usd_items = meta.get("units", {}).get("USD", [])
-        label = meta.get("label") or tag
-        matched_qtrs: set[int] = set()
-        for item in usd_items:
-            if item.get("accn") != accession or item.get("end") != period_end:
-                continue
-            val = item.get("val")
-            if val is None:
-                continue
-            qtrs = 0 if not item.get("start") else (
-                4 if item.get("form") == "10-K" else 1
-            )
-            if item.get("start") and item.get("end"):
-                try:
-                    from datetime import date
-                    days = (date.fromisoformat(item["end"]) - date.fromisoformat(item["start"])).days
-                    qtrs = max(1, min(4, round(days / 90)))
-                except ValueError:
-                    pass
-            key = f"{tag}|us-gaap/2025|{qtrs}"
-            facts.setdefault(key, []).append(str(val))
-            matched_qtrs.add(qtrs)
-        if matched_qtrs:
-            stmt = "BS" if 0 in matched_qtrs else ("CF" if tag.startswith(("Payments", "NetCash", "Depreciation")) else "IS")
-            lines.append({
-                "stmt": stmt,
-                "tag": tag,
-                "version": "us-gaap/2025",
-                "plabel": label,
-                "report": "1",
-                "line": str(len(lines) + 1),
-            })
+    for ns_name, ns_tags in all_ns.items():
+        if ns_name == "dei" or not isinstance(ns_tags, dict):
+            continue
+        ver_label = "us-gaap/2025" if ns_name == "us-gaap" else f"{ns_name}/2025"
+        for tag, meta in ns_tags.items():
+            usd_items = meta.get("units", {}).get("USD", [])
+            label = meta.get("label") or tag
+            matched_qtrs: set[int] = set()
+            for item in usd_items:
+                if item.get("accn") != accession or item.get("end") != period_end:
+                    continue
+                val = item.get("val")
+                if val is None:
+                    continue
+                qtrs = 0 if not item.get("start") else (
+                    4 if item.get("form") == "10-K" else 1
+                )
+                if item.get("start") and item.get("end"):
+                    try:
+                        from datetime import date
+                        days = (date.fromisoformat(item["end"]) - date.fromisoformat(item["start"])).days
+                        qtrs = max(1, min(4, round(days / 90)))
+                    except ValueError:
+                        pass
+                key = f"{tag}|{ver_label}|{qtrs}"
+                facts.setdefault(key, []).append(str(val))
+                matched_qtrs.add(qtrs)
+            if matched_qtrs:
+                stmt = "BS" if 0 in matched_qtrs else ("CF" if tag.startswith(("Payments", "NetCash", "Depreciation")) else "IS")
+                lines.append({
+                    "stmt": stmt,
+                    "tag": tag,
+                    "version": ver_label,
+                    "plabel": label,
+                    "report": "1",
+                    "line": str(len(lines) + 1),
+                })
     scoped_facts: dict[str, list[str]] = {}
     debt_components: dict[str, dict[str, list[str]]] = {}
+    cal_liabilities_current: list[dict[str, str]] = []
     try:
         import re
+        import xml.etree.ElementTree as ET
         base_rec = {
             "cik": norm_cik,
             "adsh": accession,
@@ -149,18 +155,42 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
         }
         tb = SecFilingToolbox(record=base_rec, metric="current_debt_usd_m", quarter=1, source_ref="sec_edgar")
         idx_json = json.loads(tb._fetch_text("index.json"))
+        dir_items = idx_json.get("directory", {}).get("item", [])
         htm_xml_name = next(
-            (item["name"] for item in idx_json.get("directory", {}).get("item", []) if str(item.get("name", "")).endswith("_htm.xml")),
+            (item["name"] for item in dir_items if str(item.get("name", "")).endswith("_htm.xml")),
             "",
         )
+        cal_xml_name = next(
+            (item["name"] for item in dir_items if str(item.get("name", "")).endswith("_cal.xml")),
+            "",
+        )
+        if cal_xml_name:
+            cal_root = ET.fromstring(tb._fetch_text(cal_xml_name))
+            seen_cal: set[str] = set()
+            for el in cal_root.iter():
+                if el.tag.endswith("calculationArc"):
+                    frm = el.attrib.get("{http://www.w3.org/1999/xlink}from", "")
+                    to = el.attrib.get("{http://www.w3.org/1999/xlink}to", "")
+                    w = el.attrib.get("weight", "1")
+                    if "LiabilitiesCurrent" in frm and "LiabilitiesAnd" not in frm:
+                        parts = to.split("_")
+                        child_tag = next((p for p in parts if p[:1].isupper() and len(p) > 3), to)
+                        if child_tag not in seen_cal:
+                            seen_cal.add(child_tag)
+                            cal_liabilities_current.append({"tag": child_tag, "weight": w})
         if htm_xml_name:
             xml_text = tb._fetch_text(htm_xml_name)
             for df in _parse_xbrl_instance_facts(xml_text, accession, norm_cik, "sec_edgar", htm_xml_name):
-                if not df.dimensions or df.value is None or df.unit != "USD":
-                    continue
-                if not df.period.endswith(period_end):
+                if df.value is None or df.unit != "USD" or not df.period.endswith(period_end):
                     continue
                 qtrs = 0 if ".." not in df.period else 1
+                if not df.dimensions:
+                    if f"{df.concept}|us-gaap/2025|{qtrs}" not in facts:
+                        ckey = f"{df.concept}|custom/2025|{qtrs}"
+                        cvals = facts.setdefault(ckey, [])
+                        if str(df.value) not in cvals:
+                            cvals.append(str(df.value))
+                    continue
                 m_seg = re.fullmatch(r"StatementBusinessSegmentsAxis=([A-Za-z0-9_]+)Member;", df.dimensions)
                 dkey = (
                     f"BusinessSegments={m_seg.group(1)};ConsolidationItems=OperatingSegments;"
@@ -197,6 +227,7 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
         "facts": facts,
         "scoped_facts": scoped_facts,
         "debt_components": debt_components,
+        "cal_liabilities_current": cal_liabilities_current,
     }
 
 

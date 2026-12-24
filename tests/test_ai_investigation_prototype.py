@@ -1061,5 +1061,135 @@ class VerificationRegistryAndPartialResolutionTests(unittest.TestCase):
         self.assertEqual(levels_seen, [0, 1])
 
 
+class DecoupledVerificationAndAdversarialTests(unittest.TestCase):
+    def _build_stb_only_record(self, *, liab_cur: str = "55457000000", ap: str = "46605000000", stb: str = "8852000000") -> dict:
+        return {
+            "cik": "0000200406",
+            "adsh": "0000200406-26-000197",
+            "period": "20260927",
+            "lines": [
+                {"stmt": "BS", "tag": "ShortTermBorrowings", "version": "us-gaap/2025", "plabel": "Loans and notes payable", "report": "2", "line": "10"},
+                {"stmt": "BS", "tag": "AccountsPayableCurrent", "version": "us-gaap/2025", "plabel": "Accounts payable", "report": "2", "line": "11"},
+                {"stmt": "BS", "tag": "LiabilitiesCurrent", "version": "us-gaap/2025", "plabel": "Total current liabilities", "report": "2", "line": "12"},
+            ],
+            "facts": {
+                "ShortTermBorrowings|us-gaap/2025|0": [stb],
+                "AccountsPayableCurrent|us-gaap/2025|0": [ap],
+                "LiabilitiesCurrent|us-gaap/2025|0": [liab_cur],
+            },
+            "scoped_facts": {
+                "ShortTermBorrowings|us-gaap/2025|0|BusinessSegments=PharmaMember;": [stb],
+            },
+        }
+
+    def test_decoupled_registered_rule_verifies_when_original_extractor_returns_none(self):
+        rec = self._build_stb_only_record()
+        # Simulate original extractor returning None while AI proposes CD-DIRECT-001
+        evidence = build_evidence_from_record(rec, "sec_companyfacts")
+        stb_id = "0000200406-26-000197|2026-09-27|ShortTermBorrowings|us-gaap/2025|undimensioned|0"
+        prop = InvestigationProposal(
+            accession="0000200406-26-000197",
+            period_end="2026-09-27",
+            metric="current_debt_usd_m",
+            status="resolved_candidate",
+            proposed_value=Decimal("8852"),
+            rule_id="CD-DIRECT-001",
+            rule_version="1.0.0",
+            evidence_ids=[stb_id],
+        )
+        with patch("sector_financials.resolve_current_debt", return_value=(None, "", "", None, None, "unresolved")):
+            res = verify_proposal(prop, evidence, rec, quarter=3)
+        self.assertEqual(res.decision, "accept_for_human_review")
+        self.assertEqual(res.verified_value_usd_m, Decimal("8852"))
+        self.assertEqual(res.rule_id, "CD-DIRECT-001")
+
+    def test_abstention_with_disclosure_fact_citation_abstains_not_rejects(self):
+        rec = self._build_stb_only_record()
+        evidence = build_evidence_from_record(rec, "sec_companyfacts")
+        df = DisclosureFact(
+            fact_id="0000200406-26-000197|R14.htm|html_table|Midstream|3M|R9C1",
+            accession="0000200406-26-000197",
+            cik="0000200406",
+            extraction_method="html_table",
+            concept="Midstream",
+            row_label="Midstream",
+            period="3 Months Ended",
+            unit="USD",
+            scale=1000000,
+            measurement_basis="footnote_table",
+            value=Decimal("100"),
+            source_ref="sec_edgar#0000200406-26-000197:R14.htm:R9:C1",
+        )
+        prop = InvestigationProposal(
+            accession="0000200406-26-000197",
+            period_end="2026-09-27",
+            metric="current_debt_usd_m",
+            status="insufficient_evidence",
+            evidence_ids=[df.fact_id],
+            abstention_reason="Combined disclosure cannot establish pure consolidated metric.",
+        )
+        res = verify_proposal(prop, evidence, rec, quarter=3, disclosure_facts={df.fact_id: df})
+        self.assertEqual(res.decision, "abstain")
+
+        bad_prop = prop.model_copy(update={"evidence_ids": ["fabricated|id"]})
+        self.assertEqual(verify_proposal(bad_prop, evidence, rec, quarter=3, disclosure_facts={df.fact_id: df}).decision, "reject")
+
+    def test_synonym_retrieval_surfaces_short_term_borrowings_and_capex_tags(self):
+        rec = self._build_stb_only_record()
+        rec["facts"]["PaymentsToAcquirePropertyPlantAndEquipment|us-gaap/2025|4"] = ["1200000000"]
+        rec["lines"].append({"stmt": "CF", "tag": "PaymentsToAcquirePropertyPlantAndEquipment", "version": "us-gaap/2025", "plabel": "Capital expenditures", "report": "7", "line": "20"})
+        tb_debt = SecFilingToolbox(record=rec, metric="current_debt_usd_m", quarter=3, source_ref="sec_edgar")
+        debt_res = tb_debt.get_financial_facts("debt")
+        self.assertTrue(any(f["concept"] == "ShortTermBorrowings" for f in debt_res["facts"]))
+
+        tb_cap = SecFilingToolbox(record=rec, metric="capex_ytd_usd_m", quarter=4, source_ref="sec_edgar")
+        cap_res = tb_cap.get_financial_facts("capex")
+        self.assertTrue(any(f["concept"] == "PaymentsToAcquirePropertyPlantAndEquipment" for f in cap_res["facts"]))
+
+    def test_adversarial_scope_overlap_missing_false_zero_and_unsupported_calc(self):
+        rec = self._build_stb_only_record()
+        rec["facts"]["DebtCurrent|us-gaap/2025|0"] = ["8852000000"]
+        evidence = build_evidence_from_record(rec, "sec_companyfacts")
+        seg_id = "0000200406-26-000197|2026-09-27|ShortTermBorrowings|us-gaap/2025|BusinessSegments=PharmaMember;|0"
+        dc_id = "0000200406-26-000197|2026-09-27|DebtCurrent|us-gaap/2025|undimensioned|0"
+        stb_id = "0000200406-26-000197|2026-09-27|ShortTermBorrowings|us-gaap/2025|undimensioned|0"
+
+        with patch("sector_financials.resolve_current_debt", return_value=(None, "", "", None, None, "unresolved")):
+            # 1. Incorrect scope (segment-only)
+            p_scope = InvestigationProposal(
+                accession="0000200406-26-000197", period_end="2026-09-27", metric="current_debt_usd_m",
+                status="resolved_candidate", proposed_value=Decimal("8852"), rule_id="CD-DIRECT-001", rule_version="1.0.0",
+                evidence_ids=[seg_id],
+            )
+            self.assertEqual(verify_proposal(p_scope, evidence, rec, quarter=3).decision, "reject")
+
+            # 2. Overlapping debt components
+            p_overlap = p_scope.model_copy(update={"evidence_ids": [dc_id, stb_id], "rule_id": "CD-SUM-002"})
+            self.assertEqual(verify_proposal(p_overlap, evidence, rec, quarter=3).decision, "reject")
+
+            # 3. Missing facts
+            p_missing = p_scope.model_copy(update={"evidence_ids": ["nonexistent_id"]})
+            self.assertEqual(verify_proposal(p_missing, evidence, rec, quarter=3).decision, "reject")
+
+            # 4. Unsupported calculation (AI arithmetic mismatch)
+            p_bad_calc = p_scope.model_copy(update={"evidence_ids": [stb_id], "proposed_value": Decimal("9999")})
+            self.assertEqual(verify_proposal(p_bad_calc, evidence, rec, quarter=3).decision, "reject")
+
+        # 5. False zero: blank DebtCurrent with unallocated LiabilitiesCurrent must NEVER resolve to 0
+        false_zero_rec = {
+            "cik": "0000775158", "adsh": "0000950170-23-036332", "period": "20230630",
+            "lines": [],
+            "facts": {
+                "AccountsPayableCurrent|us-gaap/2025|0": ["1000000000"],
+                "LiabilitiesCurrent|us-gaap/2025|0": ["1500000000"],
+            },
+            "cal_liabilities_current": [
+                {"tag": "DebtCurrent", "weight": "1"},
+                {"tag": "AccountsPayableCurrent", "weight": "1"},
+            ],
+        }
+        self.assertIsNone(sf.resolve_current_debt(false_zero_rec)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -369,6 +369,25 @@ def verify_proposal(
             reason=f"partial resolution (excluded from official metrics): {pr.uncertainty}",
         )
 
+    if proposal.status != "resolved_candidate":
+        for eid in proposal.evidence_ids:
+            ev_item = retrieved_evidence.get(eid)
+            df_item = disclosure_facts.get(eid) if disclosure_facts else None
+            if ev_item is not None:
+                if ev_item.accession != proposal.accession or ev_item.cik != rec_cik:
+                    return VerificationResult(decision="reject", reason=f"evidence {eid} filing/CIK mismatch")
+            elif df_item is not None:
+                if df_item.accession != proposal.accession or df_item.cik != rec_cik:
+                    return VerificationResult(decision="reject", reason=f"disclosure {eid} filing/CIK mismatch")
+            else:
+                return VerificationResult(decision="reject", reason=f"missing evidence_id: {eid}")
+        return VerificationResult(
+            decision="abstain",
+            rule_id=proposal.rule_id or "",
+            rule_version=proposal.rule_version or "",
+            reason=f"abstained under {proposal.status}: {proposal.explanation or 'human review required'}",
+        )
+
     expected_qtrs = 0 if proposal.metric == "current_debt_usd_m" else quarter
     bound: list[EvidenceItem] = []
     for eid in proposal.evidence_ids:
@@ -387,21 +406,18 @@ def verify_proposal(
             return VerificationResult(decision="reject", reason=f"conflicting source values for {eid}: {item.candidate_values}")
         bound.append(item)
 
-    if proposal.status != "resolved_candidate":
-        return VerificationResult(
-            decision="abstain",
-            rule_id=proposal.rule_id or "",
-            rule_version=proposal.rule_version or "",
-            reason=f"abstained under {proposal.status}: {proposal.explanation or 'human review required'}",
-        )
-
     rule_trace: dict[str, Any] = {}
-    resolved_rule_id = proposal.rule_id or ""
-    resolved_rule_ver = proposal.rule_version or ""
-    if proposal.rule_id:
+    resolved_rule_id = proposal.rule_id or (
+        ("CD-DIRECT-001" if len(bound) == 1 else "CD-SUM-002")
+        if proposal.metric == "current_debt_usd_m"
+        else "CAPEX-DIRECT-001"
+    )
+    resolved_rule_ver = proposal.rule_version or ("1.0.0" if not proposal.rule_id else "")
+    rule_res: dict[str, Any] | None = None
+    if resolved_rule_id:
         rule_res = evaluate_registered_rule(
-            rule_id=proposal.rule_id,
-            rule_version=proposal.rule_version,
+            rule_id=resolved_rule_id,
+            rule_version=resolved_rule_ver or None,
             metric=proposal.metric,
             bound_items=bound,
             record=record,
@@ -410,25 +426,32 @@ def verify_proposal(
         )
         rule_trace = rule_res.get("trace", {})
         if not rule_res.get("ok"):
-            return VerificationResult(
-                decision="reject",
-                rule_id=resolved_rule_id,
-                rule_version=resolved_rule_ver,
-                calculation_trace=rule_trace,
-                reason=rule_res.get("reason", "registered rule validation failed"),
-            )
-        resolved_rule_ver = rule_trace.get("rule_version", resolved_rule_ver)
+            if proposal.rule_id:
+                return VerificationResult(
+                    decision="reject",
+                    rule_id=resolved_rule_id,
+                    rule_version=resolved_rule_ver,
+                    calculation_trace=rule_trace,
+                    reason=rule_res.get("reason", "registered rule validation failed"),
+                )
+            rule_res = None
+        else:
+            resolved_rule_ver = rule_trace.get("rule_version", resolved_rule_ver)
 
-    if proposal.metric == "current_debt_usd_m":
-        raw_val, tags_str, basis, _, _, issue = sf.resolve_current_debt(record)
+    if rule_res and rule_res.get("ok") and rule_res.get("value_usd_m") is not None:
+        verified_m = rule_res["value_usd_m"]
+        tags_str = rule_res["tags_str"]
+        basis = rule_res["basis"]
     else:
-        raw_val, tags_str, basis = sf.resolve_capex_ytd(record, quarter)
-        issue = "no verified PP&E CapEx total" if raw_val is None else ""
+        if proposal.metric == "current_debt_usd_m":
+            raw_val, tags_str, basis, _, _, issue = sf.resolve_current_debt(record)
+        else:
+            raw_val, tags_str, basis = sf.resolve_capex_ytd(record, quarter)
+            issue = "no verified PP&E CapEx total" if raw_val is None else ""
 
-    if raw_val is None:
-        return VerificationResult(decision="reject", reason=f"deterministic reconciliation failed: {issue or 'unresolved'}")
-
-    verified_m = raw_val / USD_MILLION
+        if raw_val is None:
+            return VerificationResult(decision="reject", reason=f"deterministic reconciliation failed: {issue or 'unresolved'}")
+        verified_m = raw_val / USD_MILLION
     if verified_m != proposal.proposed_value:
         return VerificationResult(
             decision="reject",
@@ -690,6 +713,10 @@ def rank_evidence_items(
 ) -> list[list[EvidenceItem]]:
     """Rank financial evidence by phrases, metric relevance, filing context, and statement labels, preserving related groups."""
     q_norm, q_tokens = _split_camel_and_tokens(query)
+    if "debt" in q_tokens:
+        q_tokens = list(dict.fromkeys([*q_tokens, "borrowings", "commercial", "paper", "notes", "payable", "lease", "liabilities"]))
+    if "capex" in q_tokens:
+        q_tokens = list(dict.fromkeys([*q_tokens, "capital", "property", "plant", "equipment", "additions", "acquire", "investing"]))
     reconciled_keys = _reconciled_component_keys(record, metric, quarter)
 
     if metric == "current_debt_usd_m":
@@ -1511,8 +1538,11 @@ class SecFilingToolbox:
         q_norm, q_tokens = _split_camel_and_tokens(query)
         reports = self._load_summary()
         scored_reports = []
+        primary_hint = "balance sheet" if self.metric == "current_debt_usd_m" else "cash flow"
         for fname, title in reports:
             s = self._score_report_title(title, q_norm, q_tokens)
+            if primary_hint in title.lower() and "parenthetical" not in title.lower():
+                s += 3
             if not q_norm or s > 0:
                 scored_reports.append((s, fname, title))
         scored_reports.sort(key=lambda r: r[0], reverse=True)
@@ -1720,14 +1750,14 @@ def investigate_with_tools(
         half_budget = max(400, t_budget // 2)
         toolbox.tool_token_budget = half_budget
         toolbox.tool_tokens_used = 0
-        fact_query = "debt" if metric == "current_debt_usd_m" else "capex"
+        fact_query = ""
         pre_facts = toolbox.get_financial_facts(fact_query)
         gathered_evidence.append(pre_facts)
         tool_trace.append({"tool": "prefetch:get_financial_facts", "args": {"concept_filter": fact_query}})
 
         toolbox.tool_token_budget = half_budget
         toolbox.tool_tokens_used = 0
-        disc_query = "debt borrowings maturity" if metric == "current_debt_usd_m" else "capital expenditures property equipment"
+        disc_query = "balance sheet debt borrowings maturity" if metric == "current_debt_usd_m" else "cash flow capital expenditures property equipment"
         try:
             pre_disc = toolbox.search_filing_disclosures(disc_query)
             gathered_evidence.append(pre_disc)

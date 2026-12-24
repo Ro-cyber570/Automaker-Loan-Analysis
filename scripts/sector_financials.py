@@ -664,6 +664,44 @@ def _generic_current_debt_and_zero_check(record):
         return amount, tags, "additive_current_debt"
     if zero_candidates >= 1 and not additive_candidates:
         return Decimal(0), "none", "zero_debt_reconciled"
+
+    cal_children = record.get("cal_liabilities_current") or []
+    if cal_children:
+        liab_val = None
+        for k, vals in record.get("facts", {}).items():
+            parts = k.split("|")
+            if len(parts) == 3 and parts[0] == "LiabilitiesCurrent" and parts[1].startswith("us-gaap/") and parts[2] == "0" and len(vals) == 1:
+                liab_val = Decimal(vals[0])
+                break
+        if liab_val is not None and liab_val >= 0:
+            debt_vals, non_debt_vals, debt_tags_found = [], [], []
+            cal_ok = True
+            for child in cal_children:
+                ctag = child["tag"]
+                weight = Decimal(str(child.get("weight", "1")))
+                cval = None
+                for k, vals in record.get("facts", {}).items():
+                    parts = k.split("|")
+                    if len(parts) == 3 and parts[0] == ctag and parts[2] == "0" and len(vals) == 1:
+                        cval = Decimal(vals[0])
+                        break
+                if ctag in additive_tags or ctag == "DebtCurrent":
+                    if cval is not None:
+                        if cval < 0:
+                            cal_ok = False
+                            break
+                        debt_vals.append(cval * weight)
+                        debt_tags_found.append(ctag)
+                else:
+                    if cval is None or cval < 0:
+                        cal_ok = False
+                        break
+                    non_debt_vals.append(cval * weight)
+            if cal_ok and sum(debt_vals) + sum(non_debt_vals) == liab_val:
+                if debt_tags_found and len(set(debt_tags_found)) == len(debt_tags_found):
+                    return sum(debt_vals), "+".join(sorted(debt_tags_found)), "balance_sheet_cal_reconciled_debt"
+                if not debt_tags_found and non_debt_vals:
+                    return Decimal(0), "none", "balance_sheet_cal_zero_debt_reconciled"
     return None
 
 

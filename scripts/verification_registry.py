@@ -72,6 +72,156 @@ def check_current_debt_preconditions(
     return len(issues) == 0, issues, checks
 
 
+_DIRECT_DEBT_TAGS = {
+    "DebtCurrent",
+    "ShortTermBorrowings",
+    "LongTermDebtCurrent",
+    "NotesPayableCurrent",
+    "CommercialPaper",
+}
+_AGGREGATE_DEBT_TAGS = {"DebtCurrent", "DebtAndCapitalLeaseObligations", "LongTermDebt", "LongTermDebtAndCapitalLeaseObligations"}
+_DISALLOWED_COMBINED_CAPEX = {
+    "CapitalExpendituresAndInvestments",
+    "PurchasesOfPropertyAndEquipmentAndIntangibleAssets",
+    "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
+    "PaymentsToAcquireBusinessesNetOfCashAcquired",
+}
+
+
+def _record_fact_raw(record: dict[str, Any], concept: str, version: str, qtrs: int) -> Decimal | None:
+    facts = record.get("facts", {})
+    key = f"{concept}|{version}|{qtrs}"
+    vals = facts.get(key, [])
+    if not vals:
+        for k, v in facts.items():
+            parts = k.split("|")
+            if len(parts) == 3 and parts[0] == concept and parts[2] == str(qtrs) and v:
+                vals = v
+                break
+    if len(vals) != 1:
+        return None
+    try:
+        return Decimal(str(vals[0]))
+    except Exception:
+        return None
+
+
+def _bs_other_liabilities_sum(record: dict[str, Any], exclude_tags: set[str]) -> Decimal | None:
+    """Sum non-debt current liability tags on BS lines if all non-excluded BS current-liability tags have values."""
+    non_debt = set(sf._DEBT_RULES.get("non_debt_current_liability_tags", []))
+    total = Decimal(0)
+    count = 0
+    seen: set[str] = set()
+    for line in record.get("lines", []):
+        if line.get("stmt") != "BS":
+            continue
+        tag = line.get("tag", "")
+        if tag in exclude_tags or tag in seen or tag == "LiabilitiesCurrent":
+            continue
+        if tag not in non_debt:
+            continue
+        val = _record_fact_raw(record, tag, line.get("version", ""), 0)
+        if val is None or val < 0:
+            continue
+        seen.add(tag)
+        total += val
+        count += 1
+    return total if count > 0 else None
+
+
+def _evaluate_bound_current_debt(
+    logic: str,
+    bound_items: list[Any],
+    record: dict[str, Any],
+    trace: dict[str, Any],
+) -> dict[str, Any]:
+    """Independently verify current debt directly from bound evidence and balance-sheet context."""
+    if not bound_items:
+        return {"ok": False, "reason": "no evidence_ids bound for registered debt rule", "trace": trace}
+    if any(getattr(it, "dimensions", "") for it in bound_items):
+        return {"ok": False, "reason": "consolidated current debt requires undimensioned facts", "trace": trace}
+    if any(getattr(it, "unit", "") != "USD" or getattr(it, "quarters", -1) != 0 for it in bound_items):
+        return {"ok": False, "reason": "current debt requires instant (quarters=0) USD facts", "trace": trace}
+
+    seen_keys: set[tuple[str, str]] = set()
+    raw_total = Decimal(0)
+    tags: list[str] = []
+    for it in bound_items:
+        key = (it.concept, it.dimensions)
+        if key in seen_keys:
+            return {"ok": False, "reason": f"duplicate/overlapping debt component: {key}", "trace": trace}
+        seen_keys.add(key)
+        if it.value is None or it.value < 0:
+            return {"ok": False, "reason": f"invalid value for {it.concept}", "trace": trace}
+        raw_val = it.value * it.scale
+        src_val = _record_fact_raw(record, it.concept, it.version, 0)
+        if src_val is None or src_val != raw_val:
+            return {"ok": False, "reason": f"bound value for {it.concept} does not match source record", "trace": trace}
+        raw_total += raw_val
+        tags.append(it.concept)
+
+    if logic == "direct_reported_value":
+        if len(bound_items) != 1 or bound_items[0].concept not in _DIRECT_DEBT_TAGS:
+            return {"ok": False, "reason": "direct_reported_value requires single consolidated current-debt tag", "trace": trace}
+    elif logic == "non_overlapping_component_sum":
+        if any(t in _AGGREGATE_DEBT_TAGS or t not in _DIRECT_DEBT_TAGS for t in tags):
+            return {"ok": False, "reason": "non_overlapping_component_sum requires additive current-debt component tags", "trace": trace}
+
+    liab_cur = _record_fact_raw(record, "LiabilitiesCurrent", "us-gaap/2025", 0)
+    if bound_items[0].concept != "DebtCurrent" or raw_total == 0:
+        if liab_cur is None or liab_cur < raw_total:
+            return {"ok": False, "reason": "balance-sheet reconciliation requires LiabilitiesCurrent >= current debt", "trace": trace}
+        other_sum = _bs_other_liabilities_sum(record, set(tags))
+        if raw_total == 0 and (other_sum is None or other_sum != liab_cur):
+            return {"ok": False, "reason": "zero current debt requires exact LiabilitiesCurrent == non-debt current liabilities reconciliation", "trace": trace}
+        if other_sum is not None and other_sum + raw_total != liab_cur:
+            return {"ok": False, "reason": f"balance-sheet mismatch: {raw_total} + {other_sum} != LiabilitiesCurrent {liab_cur}", "trace": trace}
+
+    val_m = raw_total / USD_MILLION
+    tags_str = "+".join(tags)
+    basis = "registered_rule_direct_debt" if logic == "direct_reported_value" else "registered_rule_component_sum"
+    trace["calculation_breakdown"] = f"{tags_str} -> {val_m} USD_M"
+    trace["formula"] = trace["calculation_breakdown"]
+    trace["calculated_value_usd_m"] = str(val_m)
+    return {"ok": True, "value_usd_m": val_m, "basis": basis, "tags_str": tags_str, "trace": trace}
+
+
+def _evaluate_bound_capex(
+    bound_items: list[Any],
+    record: dict[str, Any],
+    quarter: int,
+    trace: dict[str, Any],
+) -> dict[str, Any]:
+    """Independently verify pure PP&E CapEx directly from bound evidence."""
+    if not bound_items:
+        return {"ok": False, "reason": "no evidence_ids bound for CapEx rule", "trace": trace}
+    allowed = set(sf.CAPEX_TAGS)
+    raw_total = Decimal(0)
+    tags: list[str] = []
+    seen: set[str] = set()
+    for it in bound_items:
+        if it.dimensions or it.unit != "USD" or it.quarters != quarter:
+            return {"ok": False, "reason": f"CapEx evidence {it.concept} fails consolidated/unit/quarter check", "trace": trace}
+        if it.concept in _DISALLOWED_COMBINED_CAPEX or it.concept not in allowed:
+            return {"ok": False, "reason": f"concept {it.concept} is not a verified pure PP&E CapEx tag", "trace": trace}
+        if it.concept in seen or it.value is None or it.value < 0:
+            return {"ok": False, "reason": f"invalid or duplicate CapEx component {it.concept}", "trace": trace}
+        seen.add(it.concept)
+        raw_val = it.value * it.scale
+        src_val = _record_fact_raw(record, it.concept, it.version, quarter)
+        if src_val is None or src_val != raw_val:
+            return {"ok": False, "reason": f"bound CapEx value for {it.concept} does not match source record", "trace": trace}
+        raw_total += raw_val
+        tags.append(it.concept)
+
+    val_m = raw_total / USD_MILLION
+    tags_str = "+".join(tags)
+    trace["calculation_breakdown"] = f"{tags_str} -> {val_m} USD_M"
+    trace["formula"] = trace["calculation_breakdown"]
+    trace["calculated_value_usd_m"] = str(val_m)
+    return {"ok": True, "value_usd_m": val_m, "basis": "registered_rule_capex_ppe", "tags_str": tags_str, "trace": trace}
+
+
 def evaluate_registered_rule(
     *,
     rule_id: str,
@@ -120,7 +270,7 @@ def evaluate_registered_rule(
         if logic in ("direct_reported_value", "non_overlapping_component_sum"):
             raw_val, tags_str, basis, _, _, issue = sf.resolve_current_debt(record)
             if raw_val is None:
-                return {"ok": False, "reason": f"deterministic reconciliation failed: {issue or 'unresolved'}", "trace": trace}
+                return _evaluate_bound_current_debt(logic, bound_items, record, trace)
             val_m = raw_val / USD_MILLION
             trace["calculation_breakdown"] = f"{tags_str} -> {val_m} USD_M"
             trace["formula"] = trace["calculation_breakdown"]
@@ -152,7 +302,7 @@ def evaluate_registered_rule(
     if metric == "capex_ytd_usd_m" and logic == "capex_direct_or_sum":
         raw_val, tags_str, basis = sf.resolve_capex_ytd(record, quarter)
         if raw_val is None:
-            return {"ok": False, "reason": "deterministic reconciliation failed: no verified PP&E CapEx total", "trace": trace}
+            return _evaluate_bound_capex(bound_items, record, quarter, trace)
         val_m = raw_val / USD_MILLION
         trace["calculation_breakdown"] = f"{tags_str} -> {val_m} USD_M"
         trace["formula"] = trace["calculation_breakdown"]
