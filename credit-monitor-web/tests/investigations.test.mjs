@@ -168,8 +168,11 @@ test("Authenticated non-admin disputes succeed while admin actions reject non-ad
 
     const db = new PGlite();
     await db.exec(
-      "CREATE TABLE IF NOT EXISTS public.exceptions (id bigserial PRIMARY KEY, cik text, accession text, fiscal_quarter integer, period_end date, metric text);" +
+      "CREATE TABLE IF NOT EXISTS public.company_quarterly_facts (cik text, accession text, fiscal_year integer, fiscal_quarter integer, period_end date, source_run_id bigint);" +
+      "CREATE TABLE IF NOT EXISTS public.exceptions (id bigserial PRIMARY KEY, cik text, accession text, fiscal_year integer, fiscal_quarter integer, period_end date, metric text, scope text DEFAULT 'consolidated', source_run_id bigint, investigation_status text DEFAULT 'open', created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(), UNIQUE (cik, accession, period_end, metric, scope));" +
       "CREATE TABLE IF NOT EXISTS public.resolutions (id bigserial PRIMARY KEY);" +
+      "CREATE TABLE IF NOT EXISTS public.investigation_jobs (id bigserial PRIMARY KEY, exception_id bigint, status text, worker_id text, claim_token text, attempt_count integer DEFAULT 0, max_attempts integer DEFAULT 3, next_attempt_at timestamptz, dagster_run_id text, failure_reason text DEFAULT '', requested_by text, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now());" +
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active ON public.investigation_jobs (exception_id) WHERE status IN ('queued', 'claimed');" +
       "CREATE TABLE IF NOT EXISTS public.exception_disputes (id bigserial PRIMARY KEY, exception_id bigint, resolution_id bigint, parent_id bigint, author_email text, reason text, supporting_evidence_refs jsonb, status text, created_at timestamptz DEFAULT now());" +
       "CREATE TABLE IF NOT EXISTS public.audit_history (id bigserial PRIMARY KEY, exception_id bigint, resolution_id bigint, event_type text, actor text, payload jsonb, created_at timestamptz DEFAULT now());" +
       "INSERT INTO public.exceptions (cik, accession, fiscal_quarter, period_end, metric) VALUES ('0000037996', '0000037996-26-000086', 1, '2026-03-31', 'current_debt_usd_m');"
@@ -177,7 +180,7 @@ test("Authenticated non-admin disputes succeed while admin actions reject non-ad
     const poolAdapter = { query: (sql, params) => db.query(sql, params) };
     const first = await submitExceptionDispute(null, {
       exceptionId: 1,
-      authorEmail: "analyst@creditscope.test",
+      authorEmail: "anonymous-visitor",
       reason: "Check Note 9 maturity table",
       supportingEvidenceRefs: [],
     }, poolAdapter);
@@ -185,12 +188,19 @@ test("Authenticated non-admin disputes succeed while admin actions reject non-ad
 
     const dup = await submitExceptionDispute(null, {
       exceptionId: 1,
-      authorEmail: "analyst@creditscope.test",
+      authorEmail: "anonymous-visitor",
       reason: "Check Note 9 maturity table",
       supportingEvidenceRefs: [],
     }, poolAdapter);
     assert.equal(dup.deduplicated, true);
     assert.equal(dup.dispute.id, first.dispute.id);
+
+    await submitExceptionDispute(null, { exceptionId: 1, authorEmail: "anonymous-visitor", reason: "Second comment", supportingEvidenceRefs: [] }, poolAdapter);
+    await submitExceptionDispute(null, { exceptionId: 1, authorEmail: "anonymous-visitor", reason: "Third comment", supportingEvidenceRefs: [] }, poolAdapter);
+    await assert.rejects(
+      () => submitExceptionDispute(null, { exceptionId: 1, authorEmail: "anonymous-visitor", reason: "Fourth comment", supportingEvidenceRefs: [] }, poolAdapter),
+      (err) => err?.statusCode === 429
+    );
     await db.close();
   } finally {
     if (prevAdmins === undefined) delete process.env.INVESTIGATION_ADMIN_EMAILS;

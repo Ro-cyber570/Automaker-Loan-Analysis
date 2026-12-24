@@ -809,6 +809,192 @@ def defer_investigation_job_for_rate_limit(
     }
 
 
+def assess_open_visitor_comments(
+    conn: Any,
+    *,
+    exception_id: int,
+    max_comments: int = 3,
+) -> list[dict[str, Any]]:
+    """Assess unanswered top-level visitor comments against trusted SEC evidence and post an explanatory AI reply."""
+    from ai_investigation_prototype import (
+        DEFAULT_GROQ_MODEL,
+        GroqHttpError,
+        _post_with_413_reduction,
+        load_groq_config,
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT d.id, d.resolution_id, d.author_email, d.reason, d.supporting_evidence_refs
+              FROM public.exception_disputes d
+             WHERE d.exception_id = %s
+               AND d.parent_id IS NULL
+               AND d.status = 'open'
+               AND NOT EXISTS (
+                 SELECT 1 FROM public.exception_disputes c
+                  WHERE c.parent_id = d.id AND c.author_email = 'ai-verifier@filingsignal'
+               )
+             ORDER BY d.id ASC
+             LIMIT %s
+            """,
+            (exception_id, max(1, min(5, int(max_comments)))),
+        )
+        pending_comments = cur.fetchall()
+    if not pending_comments:
+        return []
+
+    cooldown = get_api_rate_limit_cooldown(conn, provider="groq")
+    if cooldown and cooldown["remaining_seconds"] > 0:
+        return []
+
+    try:
+        api_key, model = load_groq_config()
+    except Exception:
+        return []
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT e.cik, e.accession, e.period_end::text, e.metric, e.investigation_status,
+                   r.verified_value_usd_m::text, r.reconciliation_basis, r.explanation
+              FROM public.exceptions e
+              LEFT JOIN LATERAL (
+                SELECT verified_value_usd_m, reconciliation_basis, explanation
+                  FROM public.resolutions r2
+                 WHERE r2.exception_id = e.id
+                 ORDER BY r2.id DESC LIMIT 1
+              ) r ON true
+             WHERE e.id = %s
+            """,
+            (exception_id,),
+        )
+        exc_meta = cur.fetchone()
+        cur.execute(
+            """
+            SELECT concept, value::text, unit, dimensions, source_ref
+              FROM public.evidence
+             WHERE exception_id = %s
+             ORDER BY id ASC
+             LIMIT 8
+            """,
+            (exception_id,),
+        )
+        ev_rows = [
+            {"concept": r[0], "val": r[1], "unit": r[2], "dim": r[3], "ref": r[4]}
+            for r in cur.fetchall()
+        ]
+
+    if exc_meta is None:
+        return []
+
+    posted: list[dict[str, Any]] = []
+    for comment_id, resolution_id, author_email, reason, refs_json in pending_comments:
+        prompt_payload = {
+            "cik": exc_meta[0],
+            "accession": exc_meta[1],
+            "period_end": exc_meta[2],
+            "metric": exc_meta[3],
+            "status": exc_meta[4],
+            "verified_value_usd_m": exc_meta[5],
+            "basis": exc_meta[6],
+            "current_explanation": (exc_meta[7] or "")[:400],
+            "trusted_evidence": ev_rows[:8],
+            "visitor_claim": str(reason or "")[:800],
+            "visitor_refs": refs_json if isinstance(refs_json, list) else [],
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are FilingSignal's read-only financial verification assistant. "
+                    "Assess the visitor's comment strictly against the provided SEC evidence and US GAAP definitions. "
+                    "Never invent numbers or alter verified values. Respond ONLY with JSON: "
+                    '{"reply": "2-4 sentence plain-English explanation citing the SEC evidence", "supported_challenge": true|false}.'
+                ),
+            },
+            {"role": "user", "content": json.dumps(prompt_payload, default=str)},
+        ]
+        try:
+            raw = _post_with_413_reduction(
+                lambda lvl: {
+                    "model": model or DEFAULT_GROQ_MODEL,
+                    "temperature": 0,
+                    "max_tokens": 300,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        messages[0],
+                        {"role": "user", "content": json.dumps({**prompt_payload, "trusted_evidence": ev_rows[: max(2, 8 - lvl * 3)]}, default=str)},
+                    ],
+                },
+                api_key,
+                max_retries=1,
+            )
+            content = raw["choices"][0]["message"]["content"]
+            parsed = json.loads(content) if isinstance(content, str) else {}
+            reply_text = str(parsed.get("reply") or "").strip()[:1800]
+            supported = bool(parsed.get("supported_challenge"))
+        except GroqHttpError as gerr:
+            if gerr.status_code == 429:
+                record_api_rate_limit_cooldown(
+                    conn,
+                    provider="groq",
+                    retry_after_seconds=gerr.retry_after_seconds or 60.0,
+                    reason="Groq rate limit during visitor comment assessment",
+                )
+            break
+        except Exception:
+            continue
+
+        if not reply_text:
+            continue
+
+        with conn.cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO public.exception_disputes (
+                      exception_id, resolution_id, parent_id, author_email, reason, supporting_evidence_refs, status
+                    )
+                    VALUES (%s, %s, %s, 'ai-verifier@filingsignal', %s, %s::jsonb, 'comment')
+                    RETURNING id
+                    """,
+                    (exception_id, resolution_id, comment_id, reply_text, json.dumps([r["ref"] for r in ev_rows[:3]])),
+                )
+                reply_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    UPDATE public.exception_disputes
+                       SET status = %s
+                     WHERE id = %s AND status = 'open'
+                    """,
+                    ("reinvestigating" if supported else "resolved", comment_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.audit_history (exception_id, resolution_id, event_type, actor, payload)
+                    VALUES (%s, %s, 'ai_discussion_reply_posted', 'ai-verifier@filingsignal', %s::jsonb)
+                    """,
+                    (
+                        exception_id,
+                        resolution_id,
+                        json.dumps({
+                            "comment_id": comment_id,
+                            "reply_id": reply_id,
+                            "supported_challenge": supported,
+                            "author_email": author_email,
+                        }),
+                    ),
+                )
+                cur.execute("COMMIT")
+                posted.append({"comment_id": comment_id, "reply_id": reply_id, "supported_challenge": supported})
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+    return posted
+
+
 def run_claimed_job_with_dagster(
     conn: Any,
     job_info: dict[str, Any],
@@ -844,7 +1030,7 @@ def run_claimed_job_with_dagster(
             raise RuntimeError("Dagster queued job execution failed")
         summary = res.output_for_node("verify_and_record_outcome")
         bundle = res.output_for_node("retrieve_trusted_evidence_no_retry")
-        return complete_investigation_job(
+        completed = complete_investigation_job(
             conn,
             job_id=job_info["job_id"],
             worker_id=job_info["worker_id"],
@@ -859,6 +1045,13 @@ def run_claimed_job_with_dagster(
             filing_version_id=job_info["filing_version_id"],
             source_run_id=job_info["source_run_id"],
         )
+        try:
+            replies = assess_open_visitor_comments(conn, exception_id=job_info["exception_id"])
+            if replies:
+                completed["ai_discussion_replies"] = replies
+        except Exception:
+            pass
+        return completed
     except Exception as exc:
         if "Stale worker" in str(exc):
             raise

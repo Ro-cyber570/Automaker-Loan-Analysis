@@ -9,7 +9,6 @@ import {
   ChevronRight,
   ExternalLink,
   Filter,
-  Lock,
   MessageSquareWarning,
   RefreshCw,
   Search,
@@ -298,11 +297,6 @@ export function InvestigationsPanel() {
   const [actionMsg, setActionMsg] = useState("");
 
   const [isAdmin, setIsAdmin] = useState(false);
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [actor, setActor] = useState<string | null>(null);
-  const [signInEmail, setSignInEmail] = useState("");
-  const [signInLoading, setSignInLoading] = useState(false);
-  const [signInError, setSignInError] = useState("");
 
   // Dispute state per exception
   const [disputeOpenFor, setDisputeOpenFor] = useState<number | null>(null);
@@ -328,8 +322,6 @@ export function InvestigationsPanel() {
       if (!res.ok) throw new Error(data.error || "Failed to load company investigations.");
       setCompanies(data.companies || []);
       setIsAdmin(Boolean(data.is_admin));
-      setIsAuthenticated(Boolean(data.is_authenticated || data.is_admin));
-      setActor(typeof data.actor === "string" ? data.actor : null);
       if (Array.isArray(data.sectors)) setSectors(data.sectors);
       setPage(1);
     } catch (e) {
@@ -425,36 +417,6 @@ export function InvestigationsPanel() {
     } catch (e) {
       setActionMsg(e instanceof Error ? e.message : "Decision failed.");
     }
-  };
-
-  const signInReviewer = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    setSignInError("");
-    setSignInLoading(true);
-    try {
-      const res = await fetch("/api/investigations/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: signInEmail.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Sign in failed.");
-      setIsAuthenticated(true);
-      setActor(data.actor || signInEmail.trim().toLowerCase());
-      setSignInEmail("");
-      setActionMsg(`Signed in as ${data.actor}. You can now submit disputes and replies.`);
-    } catch (err) {
-      setSignInError(err instanceof Error ? err.message : "Sign in failed.");
-    } finally {
-      setSignInLoading(false);
-    }
-  };
-
-  const signOutReviewer = async () => {
-    await fetch("/api/investigations/session", { method: "DELETE" });
-    setIsAuthenticated(false);
-    setActor(null);
-    setActionMsg("Signed out.");
   };
 
   const submitDispute = async (
@@ -730,18 +692,6 @@ export function InvestigationsPanel() {
           <button type="button" className="ghost-btn" onClick={() => void loadCompanies()} disabled={loading}>
             <RefreshCw size={14} className={loading ? "spin" : ""} /> {loading ? "Loading..." : "Refresh"}
           </button>
-          {isAuthenticated && actor && !isAdmin && (
-            <span className="inv-admin-badge" title={`Signed in as ${actor}`}>
-              {actor}
-              <button
-                type="button"
-                onClick={() => void signOutReviewer()}
-                style={{ background: "none", border: 0, cursor: "pointer", color: "inherit", fontWeight: 600, marginLeft: "4px" }}
-              >
-                Sign out
-              </button>
-            </span>
-          )}
           {isAdmin && (
             <span className="inv-admin-badge">
               <ShieldCheck size={14} /> Admin
@@ -1088,7 +1038,7 @@ export function InvestigationsPanel() {
                             </div>
                           )}
 
-                          {/* Discoverable Dispute Finding Action */}
+                          {/* Anonymous AI-Assisted Discussion */}
                           <div className="inv-dispute-section">
                             <button
                               type="button"
@@ -1098,91 +1048,65 @@ export function InvestigationsPanel() {
                               }
                             >
                               <MessageSquareWarning size={14} />
-                              {disputeOpenFor === ex.id ? "Cancel dispute" : "Dispute finding"}
+                              {disputeOpenFor === ex.id ? "Cancel" : "Discuss / challenge"}
                             </button>
 
                             {disputeOpenFor === ex.id && (
-                              isAuthenticated ? (
-                                <div className="inv-dispute-form">
-                                  <textarea
-                                    rows={2}
-                                    placeholder="Explain why this value or accounting basis should be reviewed..."
-                                    value={disputeReason}
-                                    onChange={(e) => setDisputeReason(e.target.value)}
-                                    aria-label="Dispute reason"
-                                  />
-                                  <input
-                                    type="text"
-                                    placeholder="Supporting SEC evidence references (comma-separated)..."
-                                    value={disputeEvidence}
-                                    onChange={(e) => setDisputeEvidence(e.target.value)}
-                                    aria-label="Supporting SEC evidence references"
-                                  />
-                                  <button
-                                    type="button"
-                                    className="primary-btn"
-                                    onClick={() => void submitDispute(ex.id, ex.resolution_id, null)}
-                                  >
-                                    Submit dispute
-                                  </button>
-                                </div>
-                              ) : (
-                                <div className="inv-signin-callout" role="note" style={{ flexDirection: "column", alignItems: "stretch" }}>
-                                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 500 }}>
-                                    <Lock size={14} />
-                                    <span>Sign in to submit a financial dispute or reply</span>
-                                  </div>
-                                  <form
-                                    onSubmit={(ev) => void signInReviewer(ev)}
-                                    style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "4px" }}
-                                  >
-                                    <input
-                                      type="email"
-                                      required
-                                      placeholder="reviewer@company.com"
-                                      value={signInEmail}
-                                      onChange={(ev) => setSignInEmail(ev.target.value)}
-                                      aria-label="Reviewer email for sign in"
-                                      style={{ flex: "1 1 180px", padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--line)" }}
-                                    />
-                                    <button type="submit" className="primary-btn" disabled={signInLoading}>
-                                      {signInLoading ? "Signing in..." : "Sign in to dispute"}
-                                    </button>
-                                  </form>
-                                  {signInError && (
-                                    <span style={{ color: "var(--text-red, #991b1b)", fontSize: "12px" }}>{signInError}</span>
-                                  )}
-                                </div>
-                              )
+                              <div className="inv-dispute-form">
+                                <textarea
+                                  rows={2}
+                                  placeholder="Ask a question or challenge this finding against SEC disclosures..."
+                                  value={disputeReason}
+                                  onChange={(e) => setDisputeReason(e.target.value)}
+                                  aria-label="Financial discussion comment"
+                                />
+                                <input
+                                  type="text"
+                                  placeholder="Optional SEC evidence references (comma-separated)..."
+                                  value={disputeEvidence}
+                                  onChange={(e) => setDisputeEvidence(e.target.value)}
+                                  aria-label="Optional supporting SEC evidence references"
+                                />
+                                <button
+                                  type="button"
+                                  className="primary-btn"
+                                  onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, null)}
+                                >
+                                  Post comment
+                                </button>
+                              </div>
                             )}
 
                             {ex.disputes.length > 0 && (
                               <div className="inv-dispute-thread">
-                                {ex.disputes.map((d) => (
-                                  <div key={d.id} style={{ marginBottom: "0.45rem", fontSize: "0.86rem" }}>
-                                    <strong>{d.author_email}</strong>{" "}
-                                    <span className="muted">({d.status})</span>: {d.reason}
-                                    {!d.parent_id && isAuthenticated && (
-                                      <div style={{ display: "flex", gap: "0.4rem", marginTop: "0.25rem" }}>
-                                        <input
-                                          type="text"
-                                          placeholder="Reply..."
-                                          value={replyText[d.id] || ""}
-                                          onChange={(e) =>
-                                            setReplyText((prev) => ({ ...prev, [d.id]: e.target.value }))
-                                          }
-                                        />
-                                        <button
-                                          type="button"
-                                          className="ghost-btn"
-                                          onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, Number(d.id))}
-                                        >
-                                          Reply
-                                        </button>
-                                      </div>
-                                    )}
-                                  </div>
-                                ))}
+                                {ex.disputes.map((d) => {
+                                  const isAi = d.author_email === "ai-verifier@filingsignal";
+                                  return (
+                                    <div key={d.id} style={{ marginBottom: "0.45rem", fontSize: "0.86rem" }}>
+                                      <strong>{isAi ? "AI Verification Assistant" : "Visitor"}</strong>{" "}
+                                      <span className="muted">({d.status})</span>: {d.reason}
+                                      {!d.parent_id && (
+                                        <div style={{ display: "flex", gap: "0.4rem", marginTop: "0.25rem" }}>
+                                          <input
+                                            type="text"
+                                            placeholder="Reply..."
+                                            value={replyText[d.id] || ""}
+                                            onChange={(e) =>
+                                              setReplyText((prev) => ({ ...prev, [d.id]: e.target.value }))
+                                            }
+                                          />
+                                          <button
+                                            type="button"
+                                            className="ghost-btn"
+                                            onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, Number(d.id))}
+                                          >
+                                            Reply
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>

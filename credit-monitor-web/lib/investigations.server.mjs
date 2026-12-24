@@ -1,48 +1,4 @@
-import crypto from "node:crypto";
 import pg from "pg";
-
-export const REVIEWER_COOKIE_NAME = "filingsignal_reviewer";
-
-function getReviewerSessionSecret() {
-  const base =
-    process.env.INVESTIGATION_SESSION_SECRET?.trim() ||
-    process.env.INVESTIGATION_ADMIN_TOKEN?.trim() ||
-    process.env.NEON_DATABASE_URL?.trim() ||
-    process.env.INVESTIGATION_DB_URL?.trim() ||
-    "filingsignal-local-dev-secret";
-  return crypto.createHash("sha256").update(`reviewer-session:${base}`).digest();
-}
-
-export function signReviewerCookie(email) {
-  const payload = Buffer.from(JSON.stringify({ email: String(email).trim().toLowerCase(), iat: Date.now() })).toString("base64url");
-  const sig = crypto.createHmac("sha256", getReviewerSessionSecret()).update(payload).digest("base64url");
-  return `${payload}.${sig}`;
-}
-
-export function verifyReviewerCookie(rawCookieHeader) {
-  if (!rawCookieHeader) return null;
-  const parts = String(rawCookieHeader).split(";").map((s) => s.trim());
-  const match = parts.find((p) => p.startsWith(`${REVIEWER_COOKIE_NAME}=`));
-  if (!match) return null;
-  const val = decodeURIComponent(match.slice(REVIEWER_COOKIE_NAME.length + 1));
-  const dot = val.indexOf(".");
-  if (dot <= 0) return null;
-  const payload = val.slice(0, dot);
-  const sig = val.slice(dot + 1);
-  const expected = crypto.createHmac("sha256", getReviewerSessionSecret()).update(payload).digest("base64url");
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expected);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    if (parsed && typeof parsed.email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.email)) {
-      return parsed.email;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
 
 const pools = new Map();
 
@@ -658,10 +614,6 @@ export async function requireAuthenticatedUser(request) {
     if (hdrEmail && hdrId) user = { userId: hdrId, email: hdrEmail };
   }
   if (!user || !user.email) {
-    const cookieEmail = verifyReviewerCookie(request.headers.get("cookie") || "");
-    if (cookieEmail) {
-      return { ok: true, actor: cookieEmail };
-    }
     return { ok: false, status: 401, error: "Authentication required to submit disputes." };
   }
   return { ok: true, actor: user.email };
@@ -831,6 +783,24 @@ export async function submitExceptionDispute(
     excRow = excRes.rows[0];
 
     if (!parentId) {
+      const rateRes = await pool.query(
+        `
+        SELECT
+          COUNT(*) FILTER (WHERE exception_id = $1 AND created_at >= now() - interval '15 minutes')::int AS exc_recent,
+          COUNT(*) FILTER (WHERE author_email = $2 AND created_at >= now() - interval '15 minutes')::int AS actor_recent
+        FROM public.exception_disputes
+        WHERE parent_id IS NULL
+        `,
+        [exceptionId, authorEmail]
+      );
+      const excRecent = Number(rateRes.rows[0]?.exc_recent || 0);
+      const actorRecent = Number(rateRes.rows[0]?.actor_recent || 0);
+      if (excRecent >= 5 || actorRecent >= 3) {
+        const err = new Error("Rate limit exceeded: please wait before posting another comment.");
+        err.statusCode = 429;
+        throw err;
+      }
+
       const dupRes = await pool.query(
         `
         SELECT id, exception_id, resolution_id, parent_id, author_email, reason, supporting_evidence_refs, status, created_at
@@ -879,7 +849,7 @@ export async function submitExceptionDispute(
   }
 
   let reinvestigationJob = null;
-  if (!parentId && refs.length > 0) {
+  if (!parentId) {
     reinvestigationJob = await enqueueInvestigationJob(
       connectionString,
       {
@@ -888,7 +858,7 @@ export async function submitExceptionDispute(
         period_end: excRow.period_end,
         metric: excRow.metric,
         quarter: excRow.fiscal_quarter || 4,
-        requestedBy: `dispute:${authorEmail}`,
+        requestedBy: `discussion:${authorEmail}`,
       },
       poolOverride
     );

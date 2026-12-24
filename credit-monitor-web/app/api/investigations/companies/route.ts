@@ -2,7 +2,6 @@ import {
   getInvestigationConnectionString,
   readCompanyInvestigations,
   requireAdmin,
-  requireAuthenticatedUser,
 } from "../../../../lib/investigations.server.mjs";
 
 export const dynamic = "force-dynamic";
@@ -12,16 +11,11 @@ const headers = { "Cache-Control": "private, no-store" };
 
 export async function GET(request: Request) {
   const connection = getInvestigationConnectionString();
-  const [adminAuth, userAuth] = await Promise.all([
-    requireAdmin(request),
-    requireAuthenticatedUser(request),
-  ]);
+  const adminAuth = await requireAdmin(request);
   const isAdmin = adminAuth.ok;
-  const isAuthenticated = userAuth.ok;
-  const actor = userAuth.ok ? userAuth.actor : adminAuth.ok ? adminAuth.actor : null;
   if (!connection) {
     return Response.json(
-      { source: "unconfigured", is_admin: isAdmin, is_authenticated: isAuthenticated, actor, companies: [], sectors: [] },
+      { source: "unconfigured", is_admin: isAdmin, companies: [], sectors: [] },
       { headers }
     );
   }
@@ -36,7 +30,7 @@ export async function GET(request: Request) {
   try {
     const data = await readCompanyInvestigations(connection, filters);
     return Response.json(
-      { source: "live", is_admin: isAdmin, is_authenticated: isAuthenticated, actor, ...data },
+      { source: "live", is_admin: isAdmin, ...data },
       { headers }
     );
   } catch {
