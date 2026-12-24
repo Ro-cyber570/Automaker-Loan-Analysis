@@ -995,6 +995,49 @@ def assess_open_visitor_comments(
     return posted
 
 
+def resume_deferred_comment_assessments(
+    conn: Any,
+    *,
+    max_comments: int = 3,
+) -> int:
+    """Resume any open visitor comments awaiting AI assessment while respecting Groq cooldowns."""
+    if max_comments <= 0:
+        return 0
+    cooldown = get_api_rate_limit_cooldown(conn, provider="groq")
+    if cooldown and cooldown["remaining_seconds"] > 0:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT d.exception_id
+              FROM public.exception_disputes d
+             WHERE d.parent_id IS NULL
+               AND d.status = 'open'
+               AND NOT EXISTS (
+                 SELECT 1 FROM public.exception_disputes c
+                  WHERE c.parent_id = d.id AND c.author_email = 'ai-verifier@filingsignal'
+               )
+             ORDER BY d.exception_id ASC
+             LIMIT %s
+            """,
+            (max_comments,),
+        )
+        exc_ids = [r[0] for r in cur.fetchall()]
+    if not exc_ids:
+        return 0
+    total_posted = 0
+    for exc_id in exc_ids:
+        rem = max_comments - total_posted
+        if rem <= 0:
+            break
+        cooldown = get_api_rate_limit_cooldown(conn, provider="groq")
+        if cooldown and cooldown["remaining_seconds"] > 0:
+            break
+        replies = assess_open_visitor_comments(conn, exception_id=exc_id, max_comments=rem)
+        total_posted += len(replies)
+    return total_posted
+
+
 def run_claimed_job_with_dagster(
     conn: Any,
     job_info: dict[str, Any],

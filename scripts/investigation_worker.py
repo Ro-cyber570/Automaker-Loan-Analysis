@@ -15,6 +15,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from investigation_queue import (
     claim_next_investigation_job,
     heartbeat_investigation_job,
+    resume_deferred_comment_assessments,
     run_claimed_job_with_dagster,
 )
 
@@ -128,6 +129,12 @@ def poll_loop(
         if max_jobs is not None:
             break
         time.sleep(poll_interval)
+    if max_jobs is not None and processed < max_jobs:
+        import psycopg
+        with psycopg.connect(dsn) as conn:
+            resumed = resume_deferred_comment_assessments(conn, max_comments=max_jobs - processed)
+            if resumed:
+                print(f"[{worker_id}] resumed {resumed} deferred visitor comment assessment(s)", flush=True)
     return processed
 
 

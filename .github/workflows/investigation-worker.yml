@@ -1,9 +1,9 @@
 name: Investigation worker
 
 on:
-  # Automatic production scheduling is disabled initially until explicit production approval.
-  # schedule:
-  #   - cron: '*/15 * * * *'
+  # Process up to 3 queued jobs / deferred comments once daily at 06:00 UTC.
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
       target_env:
@@ -21,7 +21,7 @@ on:
       max_jobs:
         description: Maximum queued jobs to process per run
         type: string
-        default: '10'
+        default: '3'
 
 permissions:
   contents: read
@@ -66,7 +66,7 @@ jobs:
           python scripts/investigation_worker.py --max-jobs "$MAX_JOBS" --worker-id "gha-staging-${GITHUB_RUN_ID}" --fsds-dir ""
 
   investigate-production:
-    if: github.event_name == 'workflow_dispatch' && inputs.target_env == 'production'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target_env == 'production')
     environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -86,8 +86,8 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_TOOL_TOKEN_BUDGET: '2500'
           GROQ_PROMPT_TOKEN_BUDGET: '5500'
-          ENQUEUE_RECOVERY: ${{ inputs.enqueue_from_recovery_queue }}
-          MAX_JOBS: ${{ inputs.max_jobs }}
+          ENQUEUE_RECOVERY: ${{ inputs.enqueue_from_recovery_queue || 'false' }}
+          MAX_JOBS: ${{ inputs.max_jobs || '3' }}
         shell: bash
         run: |
           if [ -z "$INVESTIGATION_DB_URL" ]; then

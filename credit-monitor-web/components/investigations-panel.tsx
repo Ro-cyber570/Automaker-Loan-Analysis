@@ -1051,6 +1051,10 @@ export function InvestigationsPanel() {
                               {disputeOpenFor === ex.id ? "Cancel" : "Discuss / challenge"}
                             </button>
 
+                            <p className="muted" style={{ fontSize: "0.78rem", margin: "0.35rem 0 0" }}>
+                              Visitor comments and AI verification responses are processed once daily.
+                            </p>
+
                             {disputeOpenFor === ex.id && (
                               <div className="inv-dispute-form">
                                 <textarea
