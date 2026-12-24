@@ -87,11 +87,11 @@ test("sessionStorage and scroll position helpers round-trip JSON safely", () => 
   const prev = globalThis.window;
   const { mockWindow } = installMockWindow("");
   try {
-    writeSessionJson("fs:inv:tech-details", { 12: true });
-    assert.deepEqual(readSessionJson("fs:inv:tech-details", {}), { 12: true });
+    writeSessionJson("fs:inv:dispute-open", 12);
+    assert.equal(readSessionJson("fs:inv:dispute-open", null), 12);
 
-    writeSessionJson("fs:inv:tech-details", null);
-    assert.deepEqual(readSessionJson("fs:inv:tech-details", {}), {});
+    writeSessionJson("fs:inv:dispute-open", null);
+    assert.equal(readSessionJson("fs:inv:dispute-open", null), null);
 
     mockWindow.scrollY = 342.7;
     saveScrollPosition("fs:inv:scroll");

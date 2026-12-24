@@ -237,7 +237,6 @@ const VALID_STATUS_FILTERS = new Set<string>([
 ]);
 const VALID_METRIC_FILTERS = new Set<string>(["current_debt_usd_m", "capex_ytd_usd_m"]);
 const SS_ADV_FILTERS = "fs:inv:advanced-filters";
-const SS_TECH_DETAILS = "fs:inv:tech-details";
 const SS_DISPUTE_OPEN = "fs:inv:dispute-open";
 const SS_LIST_SCROLL = "fs:inv:scroll";
 const ssDetailScroll = (cik: string) => `fs:inv:detail-scroll:${cik}`;
@@ -332,7 +331,6 @@ export function InvestigationsPanel() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionMsg, setActionMsg] = useState("");
   const [urlHydrated, setUrlHydrated] = useState(false);
-  const [expandedTechIds, setExpandedTechIds] = useState<Record<number, boolean>>({});
 
   const [isAdmin, setIsAdmin] = useState(false);
 
@@ -466,7 +464,6 @@ export function InvestigationsPanel() {
   // Hydrate URL & sessionStorage once on mount
   useEffect(() => {
     setShowAdvancedFilters(readSessionJson<boolean>(SS_ADV_FILTERS, false));
-    setExpandedTechIds(readSessionJson<Record<number, boolean>>(SS_TECH_DETAILS, {}));
     setDisputeOpenFor(readSessionJson<number | null>(SS_DISPUTE_OPEN, null));
     applyUrlState(true);
     setUrlHydrated(true);
@@ -790,16 +787,11 @@ export function InvestigationsPanel() {
     return restoreScrollPosition(ssDetailScroll(selectedCik), detailPanelRef.current);
   }, [urlHydrated, detailLoading, selectedCik, detail, selectedExceptionId, disputeOpenFor]);
 
-  // Persist sessionStorage for advanced filters, expanded tech details, and open dispute form
+  // Persist sessionStorage for advanced filters and open dispute form
   useEffect(() => {
     if (!urlHydrated) return;
     writeSessionJson(SS_ADV_FILTERS, showAdvancedFilters);
   }, [urlHydrated, showAdvancedFilters]);
-
-  useEffect(() => {
-    if (!urlHydrated) return;
-    writeSessionJson(SS_TECH_DETAILS, expandedTechIds);
-  }, [urlHydrated, expandedTechIds]);
 
   useEffect(() => {
     if (!urlHydrated) return;
@@ -1440,47 +1432,6 @@ export function InvestigationsPanel() {
                               </div>
                             )}
                           </div>
-
-                          <details
-                            className="inv-tech-details"
-                            open={Boolean(expandedTechIds[ex.id])}
-                            onToggle={(e) => {
-                              const isOpen = (e.currentTarget as HTMLDetailsElement).open;
-                              setExpandedTechIds((prev) => {
-                                if (Boolean(prev[ex.id]) === isOpen) return prev;
-                                return { ...prev, [ex.id]: isOpen };
-                              });
-                            }}
-                          >
-                            <summary className="muted">
-                              Advanced technical details (IDs, rule version, job logs &amp; audit history)
-                            </summary>
-                            <div className="muted inv-tech-body">
-                              <div>
-                                Exception #{ex.id} · Accession {ex.accession} · Run {ex.source_run_id ?? "n/a"} · Rule{" "}
-                                {ex.rule_id || "n/a"} {ex.rule_version || ""}
-                              </div>
-                              {ex.job_id && (
-                                <div>
-                                  Job #{ex.job_id} ({ex.job_status}) · Dagster {ex.job_dagster_run_id || "n/a"}
-                                  {ex.job_failure_reason ? ` · Note: ${ex.job_failure_reason}` : ""}
-                                </div>
-                              )}
-                              <div>Evidence items: {ex.evidence.length}</div>
-                              {ex.calculation_trace && Object.keys(ex.calculation_trace).length > 0 && (
-                                <pre>{JSON.stringify(ex.calculation_trace, null, 2)}</pre>
-                              )}
-                              {ex.audit_history.length > 0 && (
-                                <ul>
-                                  {ex.audit_history.map((a) => (
-                                    <li key={a.id}>
-                                      {a.event_type} by {a.actor} ({a.created_at})
-                                    </li>
-                                  ))}
-                                </ul>
-                              )}
-                            </div>
-                          </details>
                         </article>
                       );
                     })}

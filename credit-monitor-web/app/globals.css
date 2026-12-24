@@ -1956,24 +1956,6 @@ th {
   padding-left: 10px;
   border-left: 2px solid var(--line);
 }
-.inv-tech-details {
-  margin-top: 10px;
-  font-size: 12px;
-}
-.inv-tech-details summary {
-  cursor: pointer;
-}
-.inv-tech-body {
-  margin-top: 6px;
-  font-size: 12px;
-}
-.inv-tech-body pre {
-  white-space: pre-wrap;
-  font-size: 11px;
-  background: var(--surface-muted);
-  padding: 8px;
-  border-radius: 6px;
-}
 @media (max-width: 1024px) {
   .inv-master-detail.has-detail {
     grid-template-columns: 1fr;
