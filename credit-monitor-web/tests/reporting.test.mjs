@@ -553,3 +553,84 @@ test("readReportingView merges effective overlays into normalizeRows and stress 
   assert.equal(fallbackRows.length, 1);
   assert.equal(calls, 2);
 });
+
+test("company directory API deduplicates by CIK, computes summary, and falls back cleanly", async (t) => {
+  const { readCompanyDirectory } = await import("../lib/reporting.server.mjs");
+  const { GET: getCompanies } = await import("../app/api/companies/route.ts");
+
+  let calls = 0;
+  const mockPool = {
+    async query() {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error("relation public.company_registry does not exist");
+        err.code = "42P01";
+        throw err;
+      }
+      return {
+        rows: [
+          {
+            cik: "0000320193",
+            ticker: "",
+            company: "Apple Inc.",
+            sic: "3571",
+            industry: "Electronic Computers",
+            gics_sector: "",
+            sector_profile: "",
+            latest_period_end: "2026-09-26",
+            latest_fiscal_year: 2026,
+            latest_fiscal_quarter: 4,
+            quarter_count: 24,
+            review_count: 2,
+            is_ranked_peer: false,
+            min_year: 2021,
+            max_year: 2026,
+          },
+          {
+            cik: "0000037996",
+            ticker: "",
+            company: "FORD MOTOR CO",
+            sic: "3711",
+            industry: "Motor Vehicles & Passenger Car Bodies",
+            gics_sector: "",
+            sector_profile: "",
+            latest_period_end: "2026-09-30",
+            latest_fiscal_year: 2026,
+            latest_fiscal_quarter: 3,
+            quarter_count: 23,
+            review_count: 0,
+            is_ranked_peer: true,
+            min_year: 2021,
+            max_year: 2026,
+          },
+        ],
+      };
+    },
+  };
+
+  const dir = await readCompanyDirectory(null, mockPool);
+  assert.equal(calls, 2);
+  assert.equal(dir.companies.length, 2);
+  assert.equal(dir.summary.total_companies, 2);
+  assert.equal(dir.summary.total_rows, 47);
+  assert.equal(dir.summary.total_review_rows, 2);
+  assert.equal(dir.summary.industries.length, 2);
+
+  const prevUrl = process.env.NEON_DATABASE_URL;
+  const prevPreview = process.env.SEC_SNAPSHOT_PREVIEW;
+  delete process.env.NEON_DATABASE_URL;
+  process.env.SEC_SNAPSHOT_PREVIEW = "1";
+  t.after(() => {
+    if (prevUrl !== undefined) process.env.NEON_DATABASE_URL = prevUrl;
+    if (prevPreview === undefined) delete process.env.SEC_SNAPSHOT_PREVIEW;
+    else process.env.SEC_SNAPSHOT_PREVIEW = prevPreview;
+  });
+
+  const resp = await getCompanies();
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.source, "snapshot");
+  assert.ok(body.companies.length > 0);
+  assert.equal(new Set(body.companies.map((c) => c.cik)).size, body.companies.length);
+  assert.equal(body.summary.total_companies, body.companies.length);
+});
