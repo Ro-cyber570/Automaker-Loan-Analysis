@@ -162,6 +162,32 @@ export default function Home() {
   }
 
   const [data, setData] = useState<Dataset | null>(null),
+    [directoryItems, setDirectoryItems] = useState<Array<{
+      cik: string;
+      ticker: string;
+      company: string;
+      sic: string;
+      industry: string;
+      gics_sector?: string;
+      sector_profile?: string;
+      latest_period_end: string;
+      latest_fiscal_year: number;
+      latest_fiscal_quarter: number;
+      quarter_count: number;
+      review_count: number;
+      is_ranked_peer: boolean;
+      min_year?: number;
+      max_year?: number;
+    }>>([]),
+    [directorySummary, setDirectorySummary] = useState<{
+      total_companies: number;
+      total_rows: number;
+      total_review_rows: number;
+      min_year: number | null;
+      max_year: number | null;
+      industries: Array<{ sic: string; industry: string; count: number }>;
+    } | null>(null),
+    [directoryLoaded, setDirectoryLoaded] = useState(false),
     [error, setError] = useState(""),
     [loading, setLoading] = useState(true),
     [view, setView] = useState<View>("overview"),
@@ -285,17 +311,65 @@ export default function Home() {
     height: number;
     width: number;
   } | null>(null);
-  async function readData(requested?: Record<string, string | number>) {
+  const fetchParamsRef = useRef<string>("");
+  async function loadDirectory() {
+    try {
+      const response = await fetch("/api/companies", { cache: "no-store" });
+      if (!response.ok) return null;
+      const payload = await response.json();
+      const items = Array.isArray(payload.companies) ? payload.companies : [];
+      setDirectoryItems(items);
+      if (payload.summary) setDirectorySummary(payload.summary);
+      setDirectoryLoaded(true);
+      return items;
+    } catch {
+      return null;
+    }
+  }
+  async function readData(
+    requested?: Record<string, string | number>,
+    opts?: { ciks?: string[]; sics?: string[]; startYear?: number | null; endYear?: number | null }
+  ) {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch("/api/financials", { cache: "no-store" });
-      const result = await response.json();
-      if (!response.ok) throw Error(result.error || "Unable to read data.");
-      result.rows = normalizeRows(result.rows);
-      setData(result);
+      const baseParams = new URLSearchParams();
+      baseParams.set("limit", "2000");
+      if (opts?.ciks?.length) baseParams.set("ciks", opts.ciks.join(","));
+      if (opts?.sics?.length) baseParams.set("sic", opts.sics.join(","));
+      if (opts?.startYear) baseParams.set("start_year", String(opts.startYear));
+      if (opts?.endYear) baseParams.set("end_year", String(opts.endYear));
+
+      if (opts?.ciks && opts.ciks.length === 0) {
+        setData({ source: "live", captured_at: new Date().toISOString(), rows: [] });
+        setLoading(false);
+        return;
+      }
+
+      const allFetchedRows: Row[] = [];
+      let offset = 0;
+      let lastResult: Dataset & { summary?: unknown; pagination?: { limit: number; has_more: boolean } } = {
+        source: "live",
+        captured_at: new Date().toISOString(),
+        rows: [],
+      };
+      for (let pageIdx = 0; pageIdx < 20; pageIdx++) {
+        const pageParams = new URLSearchParams(baseParams);
+        pageParams.set("offset", String(offset));
+        const response = await fetch(`/api/financials?${pageParams.toString()}`, { cache: "no-store" });
+        const result = await response.json();
+        if (!response.ok) throw Error(result.error || "Unable to read data.");
+        lastResult = result;
+        const pageRows = normalizeRows(result.rows);
+        allFetchedRows.push(...pageRows);
+        if (!result.pagination?.has_more || pageRows.length === 0) break;
+        offset += Number(result.pagination.limit || 2000);
+      }
+
+      lastResult.rows = allFetchedRows;
+      setData(lastResult);
       if (requested) {
-        const loadedYears = result.rows.filter((row: Row) =>
+        const loadedYears = lastResult.rows.filter((row: Row) =>
           row.fiscal_year >= Number(requested.start_year) && row.fiscal_year <= Number(requested.end_year)
         ).map((row: Row) => row.fiscal_year);
         if (loadedYears.length) {
@@ -306,8 +380,8 @@ export default function Home() {
       }
       if ((requested?.ciks || requested?.cik) && Number.isInteger(Number(requested.start_year)) && Number.isInteger(Number(requested.end_year))) {
         const summaries = String(requested.ciks || requested.cik).split(",").map((cik) => {
-          const company = result.rows.find((row: Row) => row.cik === cik);
-          return `${company ? shortName(company.company) : `CIK ${cik}`}: ${companyRangeSummary(result.rows, cik, Number(requested.start_year), Number(requested.end_year))}`;
+          const company = lastResult.rows.find((row: Row) => row.cik === cik);
+          return `${company ? shortName(company.company) : `CIK ${cik}`}: ${companyRangeSummary(lastResult.rows, cik, Number(requested.start_year), Number(requested.end_year))}`;
         });
         setIngestNotice(`Ingestion finished.\n${summaries.join("\n")}\nOnly published filings that the pipeline can extract are loaded; unpublished quarters remain unavailable.`);
       }
@@ -434,18 +508,50 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    readData();
     refreshWorkflowHistory();
+    let hasSavedWatchlist = false;
     try {
       const saved = JSON.parse(
         localStorage.getItem("creditscope-watchlist") || "null"
       );
-      if (Array.isArray(saved) && saved.every((x) => typeof x === "string"))
+      if (Array.isArray(saved) && saved.every((x) => typeof x === "string") && saved.length > 0) {
         setSelected(saved);
+        hasSavedWatchlist = true;
+      }
     } catch {}
     setShowTimeBrush(readSessionJson<boolean>("fs:page:time-brush", false));
     setShowAllPeers(readSessionJson<boolean>("fs:page:all-peers", false));
     applyPageUrlState();
+    const urlParams = readUrlParams();
+    const hasUrlCiks = urlParams.get("d_ciks") !== null;
+    const hasUrlScope = urlParams.get("d_scope") !== null;
+    loadDirectory().then((items) => {
+      if (!items) {
+        setDirectoryLoaded(true);
+        readData();
+        return;
+      }
+      if (!hasUrlCiks && !hasSavedWatchlist && items.length > 0) {
+        const preferredTickers = ["AAPL", "MSFT", "XOM", "JPM", "AMZN"];
+        const chosen: string[] = [];
+        for (const t of preferredTickers) {
+          const hit = items.find((item: { ticker?: string; cik: string }) => item.ticker?.toUpperCase() === t);
+          if (hit && !chosen.includes(hit.cik)) chosen.push(hit.cik);
+        }
+        for (const item of items) {
+          if (chosen.length >= 5) break;
+          if (item.is_ranked_peer && !chosen.includes(item.cik)) chosen.push(item.cik);
+        }
+        for (const item of items) {
+          if (chosen.length >= 5) break;
+          if (!chosen.includes(item.cik)) chosen.push(item.cik);
+        }
+        setSelected(chosen);
+        if (!hasUrlScope) setCompanyScope("watchlist");
+      } else if (!hasUrlScope && hasSavedWatchlist) {
+        setCompanyScope("watchlist");
+      }
+    });
     setPageHydrated(true);
   }, [applyPageUrlState]);
 
@@ -662,9 +768,28 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [activeJob]);
   const all = data?.rows ?? emptyRows;
+  const directory = useMemo(() => {
+    if (directoryItems.length > 0) return directoryItems;
+    return companies(all).map((r) => ({
+      cik: r.cik,
+      ticker: "",
+      company: r.company,
+      sic: r.sic,
+      industry: r.industry || "",
+      latest_period_end: r.period_end,
+      latest_fiscal_year: r.fiscal_year,
+      latest_fiscal_quarter: r.fiscal_quarter,
+      quarter_count: 1,
+      review_count: r.data_status === "review" ? 1 : 0,
+      is_ranked_peer: Boolean(r.is_selected),
+    }));
+  }, [directoryItems, all]);
+  const hasRankedPeers = useMemo(
+    () => (directoryItems.length > 0 ? directoryItems.some((d) => d.is_ranked_peer) : rankedPeerRows(all).length > 0),
+    [directoryItems, all]
+  );
   const peerRows = useMemo(() => new Set(rankedPeerRows(all)), [all]);
-  const hasRankedPeers = peerRows.size > 0;
-  const companyScope = selectedScope ?? (hasRankedPeers ? "peers" : "all");
+  const companyScope = selectedScope ?? (selected.length > 0 ? "watchlist" : hasRankedPeers ? "peers" : "all");
   const secSectorMap = useMemo(
     () => Object.fromEntries(secSectors.map((s) => [s.sic, s.title])),
     [secSectors]
@@ -681,7 +806,68 @@ export default function Home() {
       )
       .slice(0, 40);
   }, [secSectors, sectorQuery]);
-  const directory = useMemo(() => companies(all), [data]);
+  const secMatchedCiks = useMemo(() => new Set(secPickerMatches.map((m) => m.cik)), [secPickerMatches]);
+  const filteredDirectory = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return directory
+      .filter((r) => {
+        if (industrySics !== null && !industrySics.includes(r.sic)) return false;
+        if (!q) return true;
+        return (
+          `${r.ticker} ${r.company} ${r.cik} ${industryName(r.sic, r.industry, secSectorMap)}`
+            .toLowerCase()
+            .includes(q) || secMatchedCiks.has(r.cik)
+        );
+      })
+      .sort((a, b) => {
+        const aSel = selected.includes(a.cik) ? 0 : 1;
+        const bSel = selected.includes(b.cik) ? 0 : 1;
+        if (aSel !== bSel) return aSel - bSel;
+        return a.company.localeCompare(b.company);
+      });
+  }, [directory, industrySics, search, secSectorMap, secMatchedCiks, selected]);
+  const explorerDirectory = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = directory.filter((r) => {
+      if (industrySics !== null && !industrySics.includes(r.sic)) return false;
+      if (companyScope === "watchlist" && !selected.includes(r.cik)) return false;
+      if (companyScope === "peers" && !r.is_ranked_peer) return false;
+      if (!q) return true;
+      return `${r.ticker} ${r.company} ${r.cik} ${industryName(r.sic, r.industry, secSectorMap)}`
+        .toLowerCase()
+        .includes(q);
+    });
+    if (sort === "name") return [...list].sort((a, b) => a.company.localeCompare(b.company));
+    if (sort === "review") return [...list].sort((a, b) => b.review_count - a.review_count || a.company.localeCompare(b.company));
+    return list;
+  }, [directory, industrySics, companyScope, selected, search, secSectorMap, sort]);
+  const explorerPageSize = 50;
+  const explorerTotalPages = Math.max(1, Math.ceil(explorerDirectory.length / explorerPageSize));
+  const safeCompanyPage = Math.min(companyPage, explorerTotalPages - 1);
+  const explorerPageCiks = useMemo(
+    () => explorerDirectory.slice(safeCompanyPage * explorerPageSize, (safeCompanyPage + 1) * explorerPageSize).map((d) => d.cik),
+    [explorerDirectory, safeCompanyPage]
+  );
+  useEffect(() => {
+    if (!pageHydrated || !directoryLoaded || directoryItems.length === 0) return;
+    let spec: { ciks?: string[]; sics?: string[]; startYear?: number | null; endYear?: number | null };
+    if (view === "companies") {
+      spec = { ciks: explorerPageCiks };
+    } else if (companyScope === "watchlist") {
+      spec = { ciks: selected, startYear, endYear };
+    } else if (companyScope === "peers") {
+      const peerCiks = directoryItems
+        .filter((d) => d.is_ranked_peer && (industrySics === null || industrySics.includes(d.sic)))
+        .map((d) => d.cik);
+      spec = { ciks: peerCiks, startYear, endYear };
+    } else {
+      spec = { sics: industrySics ?? undefined, startYear, endYear };
+    }
+    const key = JSON.stringify(spec);
+    if (fetchParamsRef.current === key) return;
+    fetchParamsRef.current = key;
+    void readData(undefined, spec);
+  }, [pageHydrated, directoryLoaded, directoryItems, view, explorerPageCiks, companyScope, selected, industrySics, startYear, endYear]);
   const selectCompanyRows = useCallback((observations: Row[]) => observations.filter(
     (r) =>
       (companyScope !== "watchlist" || selected.includes(r.cik)) &&
@@ -790,7 +976,12 @@ export default function Home() {
   const coverage = useMemo(() => reportingCoverage(all), [all]);
   const datasetEnd = coverage.last?.period_end;
   const ratioFence = useMemo(() => coverageUpperFence(all, stripCaptive), [all, stripCaptive]);
-  const industries = [...new Set(all.map((r) => r.sic))].sort();
+  const industries = useMemo(() => {
+    if (directorySummary?.industries?.length) {
+      return directorySummary.industries.map((item) => item.sic);
+    }
+    return [...new Set(all.map((r) => r.sic))].sort();
+  }, [directorySummary, all]);
   const checkedIndustries = industries.filter((sic) => industrySics === null || industrySics.includes(sic));
   const selectRows = useCallback((observations: Row[]) => selectCompanyRows(observations).filter(
     (r) => r.fiscal_year >= start && r.fiscal_year <= end
@@ -966,21 +1157,6 @@ export default function Home() {
         (signals(a, all, rules, stripCaptive).length +
           (a.data_status === "review" ? 1 : 0))
   );
-  const secMatchedCiks = new Set(secPickerMatches.map((m) => m.cik));
-  const filteredDirectory = directory
-    .filter(
-      (r) =>
-        (r.company + " " + r.cik + " " + industryName(r.sic, r.industry, secSectorMap))
-          .toLowerCase()
-          .includes(search.toLowerCase()) ||
-        (search.trim().length > 0 && secMatchedCiks.has(r.cik))
-    )
-    .sort((a, b) => {
-      const aSel = selected.includes(a.cik) ? 0 : 1;
-      const bSel = selected.includes(b.cik) ? 0 : 1;
-      if (aSel !== bSel) return aSel - bSel;
-      return a.company.localeCompare(b.company);
-    });
   const loadedCiks = new Set(directory.map((r) => r.cik));
   const unloadedSecMatches = secPickerMatches.filter((m) => !loadedCiks.has(m.cik));
   const toggle = (id: string) => {
@@ -1499,7 +1675,11 @@ export default function Home() {
                     ? `${selected.length} companies selected`
                     : "Search & select companies"}
                 </span>
-                <span className="selection-count">{latest.length} in view</span>
+                <span className="selection-count">
+                  {companyScope === "watchlist"
+                    ? `${selected.length} selected · ${directory.length} loaded`
+                    : `${latest.length} in view · ${directory.length} loaded`}
+                </span>
                 <ChevronDown size={16} />
               </button>
               {picker && (
@@ -1515,17 +1695,17 @@ export default function Home() {
                     />
                   </div>
                   <div className="picker-meta">
-                    {filteredDirectory.length} in loaded directory · SEC universe enabled
-                  </div>
-                  <div className="picker-meta">
-                    <button onClick={() => setCompanyScope("all")}>
-                      Show all companies
-                    </button>
+                    <span>
+                      {selected.length} selected · {filteredDirectory.length} of {directory.length} loaded companies
+                    </span>
                     <button type="button" onClick={() => { setSelected([]); setCompanyScope("watchlist"); }}>
                       Deselect all
                     </button>
                   </div>
                   <div className="picker-list">
+                    <div className="picker-section-label">
+                      Loaded companies ({filteredDirectory.length})
+                    </div>
                     {filteredDirectory.map((c) => (
                       <button key={c.cik} onClick={() => toggle(c.cik)}>
                         <span
@@ -1537,9 +1717,9 @@ export default function Home() {
                           {selected.includes(c.cik) && <Check size={13} />}
                         </span>
                         <span>
-                          <strong>{shortName(c.company)}</strong>
+                          <strong>{c.ticker ? `${c.ticker} · ` : ""}{shortName(c.company)}</strong>
                           <small>
-                            {industryName(c.sic, c.industry, secSectorMap)} · CIK {c.cik} {"\u00b7"} Latest loaded {c.period_end}
+                            {industryName(c.sic, c.industry, secSectorMap)} · CIK {c.cik} {"\u00b7"} Latest loaded {c.latest_period_end}
                           </small>
                         </span>
                       </button>
@@ -1619,7 +1799,12 @@ export default function Home() {
                             return industries.every((code) => next.has(code)) ? null : [...next];
                           });
                         }} />
-                        {industryName(sic, all.find((row) => row.sic === sic)?.industry, secSectorMap)}
+                        {industryName(
+                          sic,
+                          directorySummary?.industries?.find((item) => item.sic === sic)?.industry ??
+                            all.find((row) => row.sic === sic)?.industry,
+                          secSectorMap
+                        )}
                       </label>
                     ))}
                   </div>
@@ -1873,9 +2058,13 @@ export default function Home() {
                 <>
                   <section className="kpi-strip" aria-label="Key portfolio metrics">
                     <div className="kpi-card">
-                      <span className="kpi-label">Companies</span>
-                      <strong className="kpi-value">{(data as unknown as { summary?: { total_companies?: number } })?.summary?.total_companies ?? latest.length}</strong>
-                      <span className="kpi-sub">{new Set(rows.map((r) => r.sic)).size} industries · {latest.length} in view</span>
+                      <span className="kpi-label">Available companies</span>
+                      <strong className="kpi-value">{directorySummary?.total_companies ?? directory.length}</strong>
+                      <span className="kpi-sub">
+                        {companyScope === "watchlist"
+                          ? `${selected.length} selected · ${industries.length} industries`
+                          : `${latest.length} in view · ${industries.length} industries`}
+                      </span>
                     </div>
                     <div className="kpi-card">
                       <span className="kpi-label">Review signals</span>
@@ -2356,34 +2545,24 @@ export default function Home() {
                 <>
                   <div className="more-filters-panel" style={{ justifyContent: "space-between" }}>
                     <span className="mono" style={{ fontSize: "12px", color: "var(--muted)" }}>
-                      Showing {table.length} issuers · Universe:{" "}
-                      {(data as unknown as { summary?: { total_companies?: number } })?.summary?.total_companies ?? directory.length} companies
-                      {((data as unknown as { pagination?: { has_more?: boolean } })?.pagination?.has_more || companyPage > 0) &&
-                        ` · Page ${companyPage + 1}`}
+                      Showing {table.length} of {explorerDirectory.length} matching issuers · Universe:{" "}
+                      {directorySummary?.total_companies ?? directory.length} companies · Page {safeCompanyPage + 1} of {explorerTotalPages}
                     </span>
                     <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                      {companyPage > 0 && (
+                      {safeCompanyPage > 0 && (
                         <button
                           type="button"
                           className="button button-white"
-                          onClick={() => {
-                            const next = Math.max(0, companyPage - 1);
-                            setCompanyPage(next);
-                            void readData({ limit: 500, offset: next * 500 });
-                          }}
+                          onClick={() => setCompanyPage(Math.max(0, safeCompanyPage - 1))}
                         >
                           Prev
                         </button>
                       )}
-                      {(data as unknown as { pagination?: { has_more?: boolean } })?.pagination?.has_more && (
+                      {safeCompanyPage + 1 < explorerTotalPages && (
                         <button
                           type="button"
                           className="button button-white"
-                          onClick={() => {
-                            const next = companyPage + 1;
-                            setCompanyPage(next);
-                            void readData({ limit: 500, offset: next * 500 });
-                          }}
+                          onClick={() => setCompanyPage(Math.min(explorerTotalPages - 1, safeCompanyPage + 1))}
                         >
                           Next
                         </button>
@@ -2410,9 +2589,10 @@ export default function Home() {
                     <div>
                       <h2>Metric mapping review</h2>
                       <p>
-                        {reviewRows.length} flagged rows ·{" "}
-                        {rows.length - reviewRows.length} complete rows ·
-                        Missing values mean FilingSignal has no verified value for that metric and period.
+                        Selection: {reviewRows.length} flagged · {rows.length - reviewRows.length} complete ({rows.length} rows)
+                        {directorySummary && (
+                          <> · Universe: {directorySummary.total_review_rows} flagged / {directorySummary.total_rows} total rows</>
+                        )}
                       </p>
                     </div>
                     <span className="quality-pill">Mapping review</span>

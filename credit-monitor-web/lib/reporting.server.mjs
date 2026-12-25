@@ -95,6 +95,173 @@ function getPool(connectionString) {
 
 export const MAX_REPORTING_PAGE_SIZE = 2000;
 
+export function buildDirectorySummary(items) {
+  const industryMap = new Map();
+  let totalRows = 0;
+  let totalReviewRows = 0;
+  let minYear = null;
+  let maxYear = null;
+  for (const item of items) {
+    totalRows += Number(item.quarter_count || 0);
+    totalReviewRows += Number(item.review_count || 0);
+    if (Number.isInteger(item.min_year)) {
+      minYear = minYear === null ? item.min_year : Math.min(minYear, item.min_year);
+    }
+    if (Number.isInteger(item.max_year)) {
+      maxYear = maxYear === null ? item.max_year : Math.max(maxYear, item.max_year);
+    }
+    if (item.sic) {
+      const prev = industryMap.get(item.sic);
+      if (prev) {
+        prev.count += 1;
+        if (!prev.industry && item.industry) prev.industry = item.industry;
+      } else {
+        industryMap.set(item.sic, {
+          sic: item.sic,
+          industry: item.industry || "",
+          count: 1,
+        });
+      }
+    }
+  }
+  return {
+    total_companies: items.length,
+    total_rows: totalRows,
+    total_review_rows: totalReviewRows,
+    min_year: minYear,
+    max_year: maxYear,
+    industries: [...industryMap.values()].sort((a, b) => a.sic.localeCompare(b.sic)),
+  };
+}
+
+export async function readCompanyDirectory(connectionString, poolOverride = null) {
+  const pool = poolOverride || getPool(connectionString);
+  const baseCte = `
+    WITH per_cik AS (
+      SELECT cik,
+             COUNT(*)::int AS quarter_count,
+             COUNT(*) FILTER (WHERE data_status = 'review')::int AS review_count,
+             BOOL_OR(is_selected) AS is_ranked_peer,
+             MIN(fiscal_year)::int AS min_year,
+             MAX(fiscal_year)::int AS max_year
+        FROM public.v_watchlist_financials
+       GROUP BY cik
+    ),
+    latest_row AS (
+      SELECT DISTINCT ON (w.cik)
+             w.cik,
+             w.company,
+             w.sic,
+             w.industry,
+             w.period_end::text AS latest_period_end,
+             w.fiscal_year::int AS latest_fiscal_year,
+             w.fiscal_quarter::int AS latest_fiscal_quarter
+        FROM public.v_watchlist_financials AS w
+       ORDER BY w.cik, w.fiscal_year DESC, w.fiscal_quarter DESC, w.period_end DESC, w.sic
+    )
+  `;
+  const withRegistrySql = `
+    ${baseCte}
+    SELECT l.cik,
+           COALESCE(r.ticker, '') AS ticker,
+           l.company,
+           l.sic,
+           l.industry,
+           COALESCE(r.gics_sector, '') AS gics_sector,
+           COALESCE(r.sector_profile, '') AS sector_profile,
+           l.latest_period_end,
+           l.latest_fiscal_year,
+           l.latest_fiscal_quarter,
+           p.quarter_count,
+           p.review_count,
+           p.is_ranked_peer,
+           p.min_year,
+           p.max_year
+      FROM latest_row AS l
+      JOIN per_cik AS p ON p.cik = l.cik
+      LEFT JOIN public.company_registry AS r ON r.cik = l.cik
+     ORDER BY l.company ASC, l.cik ASC
+  `;
+  const withoutRegistrySql = `
+    ${baseCte}
+    SELECT l.cik,
+           '' AS ticker,
+           l.company,
+           l.sic,
+           l.industry,
+           '' AS gics_sector,
+           '' AS sector_profile,
+           l.latest_period_end,
+           l.latest_fiscal_year,
+           l.latest_fiscal_quarter,
+           p.quarter_count,
+           p.review_count,
+           p.is_ranked_peer,
+           p.min_year,
+           p.max_year
+      FROM latest_row AS l
+      JOIN per_cik AS p ON p.cik = l.cik
+     ORDER BY l.company ASC, l.cik ASC
+  `;
+  let rows;
+  try {
+    ({ rows } = await pool.query(withRegistrySql));
+  } catch (err) {
+    if (err && err.code === "42P01") {
+      try {
+        ({ rows } = await pool.query(withoutRegistrySql));
+      } catch (innerErr) {
+        if (innerErr && innerErr.code === "42P01") {
+          const all = await readReportingView(connectionString, poolOverride);
+          const byCik = new Map();
+          for (const row of all) {
+            const prev = byCik.get(row.cik);
+            const isNewer =
+              !prev ||
+              row.fiscal_year > prev.latest_fiscal_year ||
+              (row.fiscal_year === prev.latest_fiscal_year && row.fiscal_quarter > prev.latest_fiscal_quarter);
+            const qCount = (prev?.quarter_count || 0) + 1;
+            const rCount = (prev?.review_count || 0) + (row.data_status === "review" ? 1 : 0);
+            const minY = prev ? Math.min(prev.min_year, row.fiscal_year) : row.fiscal_year;
+            const maxY = prev ? Math.max(prev.max_year, row.fiscal_year) : row.fiscal_year;
+            const base = isNewer
+              ? {
+                  cik: row.cik,
+                  ticker: "",
+                  company: row.company,
+                  sic: row.sic,
+                  industry: row.industry || "",
+                  gics_sector: "",
+                  sector_profile: "",
+                  latest_period_end: row.period_end,
+                  latest_fiscal_year: row.fiscal_year,
+                  latest_fiscal_quarter: row.fiscal_quarter,
+                }
+              : prev;
+            byCik.set(row.cik, {
+              ...base,
+              quarter_count: qCount,
+              review_count: rCount,
+              is_ranked_peer: Boolean(prev?.is_ranked_peer || row.is_selected),
+              min_year: minY,
+              max_year: maxY,
+            });
+          }
+          rows = [...byCik.values()].sort((a, b) => a.company.localeCompare(b.company) || a.cik.localeCompare(b.cik));
+        } else {
+          throw innerErr;
+        }
+      }
+    } else {
+      throw err;
+    }
+  }
+  return {
+    companies: rows,
+    summary: buildDirectorySummary(rows),
+  };
+}
+
 export async function readReportingView(connectionString, poolOverride = null) {
   const pool = poolOverride || getPool(connectionString);
   try {
