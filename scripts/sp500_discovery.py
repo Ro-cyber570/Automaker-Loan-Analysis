@@ -309,9 +309,11 @@ def run_incremental_cycle(
             failed += 1
 
     det_summary = None
+    stmt_summary = None
     if succeeded > 0:
         import batch_investigate
         det_summary = batch_investigate.run_deterministic_batch(dsn, user_agent=user_agent, limit=250)
+        stmt_summary = batch_investigate.run_statement_aware_batch(dsn, user_agent=user_agent, limit=100)
 
     return {
         "discovery": discovery,
@@ -319,6 +321,7 @@ def run_incremental_cycle(
         "jobs_succeeded": succeeded,
         "jobs_failed": failed,
         "deterministic_recovery": det_summary,
+        "statement_aware_recovery": stmt_summary,
     }
 
 

@@ -312,6 +312,59 @@ class Sp500PipelineTests(unittest.TestCase):
         self.assertIsNone(val_c)
         self.assertIn("conflicting", err_c)
 
+    def test_statement_aware_cal_and_negative_controls(self):
+        import statement_xbrl as sx
+
+        bs_role = "http://example.com/role/BalanceSheet"
+        cf_role = "http://example.com/role/CashFlows"
+        bundle = sx.FilingStatementBundle(
+            cik="0000000001",
+            accession="0000000001-26-000001",
+            source_dir_url="https://www.sec.gov/Archives/edgar/data/1/000000000126000001",
+            bs_roles=[bs_role],
+            cf_roles=[cf_role],
+            role_names={bs_role: "Consolidated Balance Sheets", cf_role: "Consolidated Statements of Cash Flows"},
+            pre_arcs={
+                bs_role: [("LiabilitiesCurrentAbstract", "LiabilitiesCurrent", 1.0, "")],
+                cf_role: [("InvestingAbstract", "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets", 1.0, "")],
+            },
+            cal_arcs={
+                bs_role: {
+                    "LiabilitiesCurrent": [
+                        ("AccountsPayableCurrent", 1.0, 1.0),
+                        ("OperatingLeaseLiabilityCurrent", 1.0, 2.0),
+                        ("CustomShortTermNotesPayable", 1.0, 3.0),
+                    ]
+                }
+            },
+            labels={
+                "CustomShortTermNotesPayable": {"label": "Short-term borrowings and current notes payable"},
+            },
+            facts=[
+                sx.StatementFact("LiabilitiesCurrent", "us-gaap", sx.Decimal("1000000000"), "USD", "-6", None, "2026-03-31", "c1", False),
+                sx.StatementFact("AccountsPayableCurrent", "us-gaap", sx.Decimal("600000000"), "USD", "-6", None, "2026-03-31", "c1", False),
+                sx.StatementFact("OperatingLeaseLiabilityCurrent", "us-gaap", sx.Decimal("100000000"), "USD", "-6", None, "2026-03-31", "c1", False),
+                sx.StatementFact("CustomShortTermNotesPayable", "custom", sx.Decimal("300000000"), "USD", "-6", None, "2026-03-31", "c1", False),
+                sx.StatementFact("PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets", "us-gaap", sx.Decimal("84000000"), "USD", "-6", "2026-01-01", "2026-03-31", "c2", False),
+            ],
+        )
+
+        # 1. Statement-aware cal decomposition recovers custom debt tag while excluding OperatingLeaseLiabilityCurrent
+        res_debt = sx.verify_current_debt_from_statement(bundle, period_end="2026-03-31", sector_profile="industrial")
+        self.assertEqual(res_debt["status"], "verified")
+        self.assertEqual(res_debt["rule_id"], "CD-STMT-CAL-001")
+        self.assertEqual(float(res_debt["value_usd_m"]), 300.0)
+
+        # 2. Bundled CapEx + intangibles returns partial_resolution, NEVER official verified PP&E CapEx
+        res_capex = sx.verify_capex_from_statement(bundle, period_end="2026-03-31", sector_profile="industrial")
+        self.assertEqual(res_capex["status"], "partial_resolution")
+        self.assertEqual(float(res_capex["alternative_value_usd_m"]), 84.0)
+
+        # 3. Negative control: ambiguous combined label must abstain (unresolved)
+        bundle.labels["CustomShortTermNotesPayable"]["label"] = "Accrued liabilities and short-term debt"
+        res_ambig = sx.verify_current_debt_from_statement(bundle, period_end="2026-03-31", sector_profile="industrial")
+        self.assertEqual(res_ambig["status"], "unresolved")
+
 
 if __name__ == "__main__":
     unittest.main()

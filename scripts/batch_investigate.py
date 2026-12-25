@@ -24,6 +24,7 @@ import ingest_company as ic
 import investigation_queue as iq
 import sec_client
 import sector_financials as sf
+import statement_xbrl as sx
 
 USD_MILLION = Decimal("1000000")
 
@@ -412,6 +413,178 @@ def run_deterministic_batch(
     }
 
 
+def run_statement_aware_batch(
+    dsn: str,
+    *,
+    user_agent: str,
+    cache_dir: Path = sec_client.DEFAULT_CACHE_DIR,
+    limit: int | None = None,
+    ciks: list[str] | None = None,
+) -> dict[str, Any]:
+    """Execute resumable statement-aware recovery grouped by accession (0 Groq calls)."""
+    started = time.monotonic()
+    sec_stats = {"network_requests": 0, "cache_hits": 0}
+    with psycopg.connect(dsn, sslmode="require") as conn:
+        pre_counts = _snapshot_exception_counts(conn)
+        params: list[Any] = []
+        cik_clause = ""
+        if ciks:
+            cik_clause = "AND e.cik = ANY(%s::text[])"
+            params.append([c.zfill(10) for c in ciks])
+        limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
+        open_rows = conn.execute(
+            f"""
+            SELECT e.id, e.cik, e.accession, e.fiscal_year, e.fiscal_quarter, e.period_end::text,
+                   e.metric, e.filing_version_id, e.source_run_id,
+                   COALESCE(r.sector_profile, 'non_sp500') AS sector_profile
+              FROM public.exceptions e
+              LEFT JOIN public.company_registry r ON r.cik = e.cik
+             WHERE e.investigation_status = 'open'
+               {cik_clause}
+             ORDER BY COALESCE(e.fiscal_year, 0) DESC, COALESCE(e.fiscal_quarter, 0) DESC, e.cik, e.accession
+             {limit_clause}
+            """,
+            params,
+        ).fetchall()
+
+    by_accn: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+    for row in open_rows:
+        by_accn[(row[1], row[2])].append(row)
+
+    investigated = 0
+    newly_verified = 0
+    partial_findings = 0
+    unresolved_open = 0
+    by_rule: dict[str, int] = defaultdict(int)
+    errors = 0
+
+    with psycopg.connect(dsn, sslmode="require") as conn:
+        for (cik, accn), items in by_accn.items():
+            bundle = sx.fetch_filing_statement_bundle(
+                cik, accn, user_agent=user_agent, cache_dir=cache_dir, stats=sec_stats
+            )
+            if bundle.fetch_error:
+                errors += len(items)
+                continue
+
+            for exc_id, _, _, fy, fq, pend, metric, fv_id, run_id, sector in items:
+                investigated += 1
+                if metric == "current_debt_usd_m":
+                    res = sx.verify_current_debt_from_statement(bundle, period_end=pend, sector_profile=sector)
+                else:
+                    res = sx.verify_capex_from_statement(bundle, period_end=pend, sector_profile=sector)
+
+                status = res["status"]
+                if status == "unresolved":
+                    unresolved_open += 1
+                    continue
+
+                rule_id = res["rule_id"]
+                tags = res.get("tags", [])
+                val_m = res.get("value_usd_m") if status == "verified" else res.get("alternative_value_usd_m")
+                ev_dict = {}
+                for idx_t, tag in enumerate(tags):
+                    ev_dict[f"stmt_{idx_t}_{tag}"] = {
+                        "evidence_id": f"stmt_{idx_t}_{tag}",
+                        "cik": cik,
+                        "accession": accn,
+                        "concept": tag,
+                        "value": str(val_m) if len(tags) == 1 and val_m is not None else None,
+                        "unit": "USD_M",
+                        "dimensions": "undimensioned",
+                        "extraction_method": "xbrl_statement",
+                        "period_end": pend,
+                        "source_ref": f"{bundle.source_dir_url} ({res.get('role', '')})",
+                    }
+
+                if status == "verified":
+                    summary = _build_det_summary(
+                        accession=accn,
+                        period_end=pend,
+                        metric=metric,
+                        value_usd_m=val_m,
+                        tags_str="+".join(tags),
+                        basis=res["basis"],
+                        rule_id=rule_id,
+                    )
+                    summary["resolution_path"] = "deterministic_only"
+                    summary["verification"]["calculation_trace"]["calculation_breakdown"] = res.get("breakdown", "")
+                    summary["verification"]["calculation_trace"]["statement_role"] = res.get("role", "")
+                    newly_verified += 1
+                else:
+                    summary = {
+                        "accession": accn,
+                        "period_end": pend,
+                        "metric": metric,
+                        "resolution_path": "deterministic_only",
+                        "ai_skipped": True,
+                        "final_decision": "partial_resolution",
+                        "value_usd_m": None,
+                        "proposal": {
+                            "status": "partial_resolution",
+                            "scope": "consolidated",
+                            "partial_resolution": {
+                                "alternative_value_usd_m": str(val_m),
+                                "measurement_basis": res["basis"],
+                                "calculation": res.get("breakdown", ""),
+                                "assumptions": ["Alternative bundled expenditure; excluded from pure PP&E CapEx."],
+                                "source_refs": [bundle.source_dir_url],
+                                "uncertainty": "Includes non-PP&E acquisitions or real estate investments.",
+                            },
+                        },
+                        "verification": {
+                            "decision": "partial_resolution",
+                            "reconciliation_basis": res["basis"],
+                            "rule_id": rule_id,
+                            "rule_version": "1.1.0",
+                            "calculation_trace": {
+                                "rule_id": rule_id,
+                                "rule_version": "1.1.0",
+                                "measurement_basis": res["basis"],
+                                "calculation_breakdown": res.get("breakdown", ""),
+                                "statement_role": res.get("role", ""),
+                            },
+                        },
+                    }
+                    partial_findings += 1
+
+                ep.persist_investigation_outcome(
+                    conn,
+                    summary,
+                    ev_dict,
+                    cik=cik,
+                    fiscal_year=int(fy) if fy else int(pend[:4]),
+                    fiscal_quarter=int(fq) if fq else None,
+                    filing_version_id=fv_id,
+                    source_run_id=run_id,
+                    actor="batch_statement_xbrl_v1",
+                    auto_publish=True,
+                )
+                by_rule[rule_id] += 1
+
+    pub_post = auto_publish_verified_awaiting_resolutions(dsn)
+    with psycopg.connect(dsn, sslmode="require") as conn:
+        post_counts = _snapshot_exception_counts(conn)
+
+    elapsed = round(time.monotonic() - started, 2)
+    return {
+        "mode": "statement",
+        "groq_calls": 0,
+        "token_consumption": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "sec_stats": sec_stats,
+        "total_distinct_exceptions_investigated": investigated,
+        "newly_verified_figures": newly_verified,
+        "partial_findings": partial_findings,
+        "unresolved_remaining_open": unresolved_open,
+        "errors": errors,
+        "by_rule": dict(by_rule),
+        "awaiting_approval_reconciliation": pub_post,
+        "pre_counts": pre_counts,
+        "post_counts": post_counts,
+        "processing_time_seconds": elapsed,
+    }
+
+
 def _fetch_prioritized_ai_candidates(conn: Any, *, limit: int) -> list[tuple[Any, ...]]:
     """Prioritize open exceptions by recency, materiality, sector, and metric."""
     return conn.execute(
@@ -614,7 +787,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Scaled deterministic + prioritized AI investigation runner")
     parser.add_argument("--dsn", default=os.environ.get("INVESTIGATION_DB_URL") or os.environ.get("NEON_DATABASE_URL", ""))
     parser.add_argument("--user-agent", default=os.environ.get("SEC_USER_AGENT", "FilingSignal/2.1 contact@filingsignal.local"))
-    parser.add_argument("--mode", choices=("deterministic", "ai"), default="deterministic")
+    parser.add_argument("--mode", choices=("deterministic", "statement", "ai"), default="deterministic")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--max-ai-jobs", type=int, default=10)
     parser.add_argument("--token-budget", type=int, default=40000)
@@ -629,6 +802,8 @@ def main() -> None:
         with psycopg.connect(args.dsn, sslmode="require") as conn:
             res["post_counts"] = _snapshot_exception_counts(conn)
         res["awaiting_approval_reconciliation"] = {"pre": pub_pre, "post": pub_post}
+    elif args.mode == "statement":
+        res = run_statement_aware_batch(args.dsn, user_agent=args.user_agent, limit=args.limit)
     else:
         res = run_prioritized_ai_batch(
             args.dsn,
