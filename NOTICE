@@ -1,0 +1,25 @@
+FilingSignal
+Copyright 2026 FilingSignal Contributors
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+--------------------------------------------------------------------------------
+Bundled Sample Financial Data (credit-monitor-web/lib/sec-snapshot.json)
+--------------------------------------------------------------------------------
+The bundled sample dataset (sec-snapshot.json) is derived exclusively from
+publicly available U.S. Securities and Exchange Commission (SEC) EDGAR filings
+(Forms 10-K and 10-Q). U.S. federal government public-domain filing data and
+public corporate XBRL financial statements may be freely redistributed without
+proprietary data-vendor restrictions.
+
+--------------------------------------------------------------------------------
+Third-Party Software Attributions
+--------------------------------------------------------------------------------
+- Next.js, React, React DOM, Recharts, node-postgres (pg): MIT License
+- Lucide React: ISC License
+- Dagster: Apache License, Version 2.0
+- Pydantic: MIT License
+- psycopg[binary]: GNU Lesser General Public License v3.0 (LGPL-3.0), used as
+  an unmodified library dependency
+- PostgreSQL (postgres:16-alpine container image): PostgreSQL License
+- Node.js (node:22-alpine) & Python (python:3.12-slim): MIT / PSF Licenses

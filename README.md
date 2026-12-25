@@ -73,12 +73,17 @@ FilingSignal separates **deterministic extraction**, **AI-assisted proposal**, a
 
 ### Screenshots
 
-Key UI views available at `http://127.0.0.1:3000`:
-- **Liquidity & Credit Dashboard**: Sector rankings, cash-to-current-debt ratios, trailing free cash flow, and point-in-time (`as_of`) replay.
-- **Investigation Center**: Exception queue, evidence inspection, worker job status, human approval/rejection, and threaded dispute comments.
-- **Stress & Screening Panel**: Covenant stress testing and custom screening rules.
+**Overview & Financial Review Signals**
 
-*(Note: Static screenshot assets are not yet bundled in the repository; capture and add them under `docs/screenshots/` before publishing the release announcement.)*
+![FilingSignal Overview](docs/screenshots/overview.png)
+
+**Investigation Center**
+
+![FilingSignal Investigation Center](docs/screenshots/investigation-center.png)
+
+**Projected 12-Month Cash Shortfall (Stress Simulation)**
+
+![FilingSignal Stress Simulation](docs/screenshots/stress-simulation.png)
 
 ### Limitations
 
