@@ -339,6 +339,7 @@ export function InvestigationsPanel() {
   const [disputeReason, setDisputeReason] = useState("");
   const [disputeEvidence, setDisputeEvidence] = useState("");
   const [replyText, setReplyText] = useState<Record<number, string>>({});
+  const [expandedReasoning, setExpandedReasoning] = useState<Record<number, boolean>>({});
 
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -1197,6 +1198,9 @@ export function InvestigationsPanel() {
             </div>
 
             <div className="inv-detail-body">
+              <div className="inv-global-notice">
+                Visitor comments and AI verification responses are processed once daily.
+              </div>
               {detailLoading ? (
                 <p className="muted">Loading company metrics and SEC evidence...</p>
               ) : groupedByMetric.length === 0 ? (
@@ -1218,33 +1222,43 @@ export function InvestigationsPanel() {
                           : typeof trace.formula === "string"
                             ? trace.formula
                             : null;
+                      const isExpanded = selectedExceptionId === Number(ex.id);
+                      const fullText = formatReadableExplanation(ex);
+                      const showFull = Boolean(expandedReasoning[Number(ex.id)]);
+                      const conciseText =
+                        !showFull && fullText.length > 220
+                          ? fullText.slice(0, 217).trimEnd() + "…"
+                          : fullText;
+                      const rawCited = (ex as unknown as { cited_evidence_ids?: unknown }).cited_evidence_ids;
+                      const citedIds = Array.isArray(rawCited) ? rawCited.map(String) : [];
+                      const citedEvidence = citedIds.length
+                        ? ex.evidence.filter((ev) => citedIds.includes(ev.evidence_id) || citedIds.includes(String(ev.id)))
+                        : ex.evidence.slice(0, 3);
 
                       return (
                         <article
                           key={ex.id}
                           id={`inv-ex-${ex.id}`}
-                          className={`inv-finding-card ${selectedExceptionId === Number(ex.id) ? "is-selected" : ""}`}
-                          style={
-                            selectedExceptionId === Number(ex.id)
-                              ? { borderColor: "var(--accent, #2563eb)", boxShadow: "0 0 0 2px rgba(37,99,235,0.16)" }
-                              : undefined
-                          }
+                          className={`inv-quarter-row ${isExpanded ? "is-selected" : ""}`}
                         >
-                          <div className="inv-finding-top">
-                            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                              <button
-                                type="button"
-                                className="ghost-btn"
-                                style={{ padding: "0.15rem 0.45rem", fontWeight: 700 }}
-                                aria-pressed={selectedExceptionId === Number(ex.id)}
-                                onClick={() => selectInvestigation(Number(ex.id))}
-                                title="Select / link this investigation"
-                              >
+                          <button
+                            type="button"
+                            className="inv-quarter-summary"
+                            aria-expanded={isExpanded}
+                            onClick={() => selectInvestigation(Number(ex.id))}
+                          >
+                            <span style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                              <strong className="mono">
                                 FY{ex.fiscal_year ?? ex.period_end.slice(0, 4)} Q{ex.fiscal_quarter ?? "?"}
-                              </button>
-                              <span className="muted" style={{ fontSize: "0.82rem" }}>
+                              </strong>
+                              <span className="muted mono" style={{ fontSize: "0.8rem" }}>
                                 {ex.period_end}
                               </span>
+                              <span className="mono" style={{ fontSize: "0.8rem" }}>
+                                {money(original)} → {money(corrected)}
+                              </span>
+                            </span>
+                            <span style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}>
                               <span
                                 className="inv-badge"
                                 style={{
@@ -1255,183 +1269,197 @@ export function InvestigationsPanel() {
                               >
                                 {badge.label}
                               </span>
-                            </div>
-                            <a
-                              href={ex.filing_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="ghost-btn"
-                            >
-                              SEC Filing <ExternalLink size={13} />
-                            </a>
-                          </div>
+                              <ChevronRight
+                                size={14}
+                                style={{ transform: isExpanded ? "rotate(90deg)" : undefined }}
+                              />
+                            </span>
+                          </button>
 
-                          <div className="inv-values-grid">
-                            <div>
-                              <span className="muted">Original</span>
-                              <strong>{money(original)}</strong>
-                            </div>
-                            <div>
-                              <span className="muted">Verified</span>
-                              <strong>{money(corrected)}</strong>
-                            </div>
-                          </div>
-
-                          <p className="inv-reasoning">{formatReadableExplanation(ex)}</p>
-                          {arithmetic && (
-                            <div className="inv-arithmetic">
-                              <span className="muted">Arithmetic:</span> <code>{arithmetic}</code>
-                            </div>
-                          )}
-
-                          {ex.partial_resolution && (
-                            <div className="inv-partial-box">
-                              <div style={{ fontWeight: 600 }}>
-                                Partial finding (excluded from official metrics):{" "}
-                                {money(toNum(ex.partial_resolution.alternative_value_usd_m))}
-                              </div>
-                              <div style={{ fontSize: "0.86rem", marginTop: "0.25rem" }}>
-                                {ex.partial_resolution.calculation}
-                              </div>
-                              <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.25rem" }}>
-                                Limitations: {ex.partial_resolution.uncertainty}
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Clickable SEC Evidence Links */}
-                          {(ex.evidence.length > 0 || (ex.partial_resolution?.source_refs?.length ?? 0) > 0) && (
-                            <div className="inv-evidence-links">
-                              <span className="muted" style={{ fontSize: "0.8rem" }}>
-                                SEC evidence:
-                              </span>
-                              {ex.evidence.slice(0, 4).map((ev) => (
+                          {isExpanded && (
+                            <div style={{ padding: "0.75rem 0.9rem" }}>
+                              <div className="inv-finding-top" style={{ marginBottom: "0.45rem" }}>
+                                <div className="inv-values-grid" style={{ margin: 0 }}>
+                                  <div>
+                                    <span className="muted">Original</span>
+                                    <strong className="mono">{money(original)}</strong>
+                                  </div>
+                                  <div>
+                                    <span className="muted">Verified</span>
+                                    <strong className="mono">{money(corrected)}</strong>
+                                  </div>
+                                </div>
                                 <a
-                                  key={ev.id}
-                                  href={buildSecEvidenceUrl(ex.filing_url, ev.source_ref)}
+                                  href={ex.filing_url}
                                   target="_blank"
                                   rel="noreferrer"
-                                  className="inv-evidence-chip"
-                                  title={ev.source_ref}
+                                  className="ghost-btn"
                                 >
-                                  {ev.concept} <ExternalLink size={11} />
+                                  SEC Filing <ExternalLink size={13} />
                                 </a>
-                              ))}
-                              {(ex.partial_resolution?.source_refs || []).slice(0, 3).map((ref, idx) => (
-                                <a
-                                  key={`${ex.id}-ref-${idx}`}
-                                  href={buildSecEvidenceUrl(ex.filing_url, ref)}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inv-evidence-chip"
-                                >
-                                  {ref.split(":").slice(-1)[0] || "SEC source"} <ExternalLink size={11} />
-                                </a>
-                              ))}
-                            </div>
-                          )}
+                              </div>
 
-                          {isAdmin && ex.resolution_id && ex.approval_status === "pending_human_approval" && (
-                            <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.6rem" }}>
-                              <button
-                                type="button"
-                                className="primary-btn"
-                                onClick={() => void submitDecision(ex.id, ex.resolution_id!, true)}
-                              >
-                                <Check size={14} /> Approve
-                              </button>
-                              <button
-                                type="button"
-                                className="ghost-btn"
-                                onClick={() => void submitDecision(ex.id, ex.resolution_id!, false)}
-                              >
-                                Reject
-                              </button>
-                            </div>
-                          )}
+                              <p className="inv-reasoning" style={{ marginBottom: "0.4rem" }}>
+                                {conciseText}
+                                {fullText.length > 220 && (
+                                  <button
+                                    type="button"
+                                    className="ghost-btn"
+                                    style={{ marginLeft: "0.4rem", padding: "0.1rem 0.4rem", fontSize: "0.78rem" }}
+                                    onClick={() =>
+                                      setExpandedReasoning((prev) => ({ ...prev, [Number(ex.id)]: !showFull }))
+                                    }
+                                  >
+                                    {showFull ? "Show less" : "Full reasoning"}
+                                  </button>
+                                )}
+                              </p>
+                              {arithmetic && (
+                                <div className="inv-arithmetic">
+                                  <span className="muted">Arithmetic:</span> <code>{arithmetic}</code>
+                                </div>
+                              )}
 
-                          {/* Anonymous AI-Assisted Discussion */}
-                          <div className="inv-dispute-section">
-                            <button
-                              type="button"
-                              className="ghost-btn inv-dispute-btn"
-                              onClick={() => {
-                                const exId = Number(ex.id);
-                                const next = disputeOpenFor === exId ? null : exId;
-                                setDisputeOpenFor(next);
-                                if (next !== null) {
-                                  setSelectedExceptionId(exId);
-                                  writeUrlParams({ inv: exId });
-                                }
-                              }}
-                            >
-                              <MessageSquareWarning size={14} />
-                              {disputeOpenFor === Number(ex.id) ? "Cancel" : "Discuss / challenge"}
-                            </button>
+                              {ex.partial_resolution && (
+                                <div className="inv-partial-box">
+                                  <div style={{ fontWeight: 600 }}>
+                                    Partial finding (excluded from official metrics):{" "}
+                                    {money(toNum(ex.partial_resolution.alternative_value_usd_m))}
+                                  </div>
+                                  <div style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
+                                    {ex.partial_resolution.calculation}
+                                  </div>
+                                  <div className="muted" style={{ fontSize: "0.8rem", marginTop: "0.2rem" }}>
+                                    Limitations: {ex.partial_resolution.uncertainty}
+                                  </div>
+                                </div>
+                              )}
 
-                            <p className="muted" style={{ fontSize: "0.78rem", margin: "0.35rem 0 0" }}>
-                              Visitor comments and AI verification responses are processed once daily.
-                            </p>
+                              {(citedEvidence.length > 0 || (ex.partial_resolution?.source_refs?.length ?? 0) > 0) && (
+                                <div className="inv-evidence-links">
+                                  <span className="muted" style={{ fontSize: "0.8rem" }}>
+                                    Cited SEC evidence:
+                                  </span>
+                                  {citedEvidence.map((ev) => (
+                                    <a
+                                      key={ev.id}
+                                      href={buildSecEvidenceUrl(ex.filing_url, ev.source_ref)}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inv-evidence-chip"
+                                      title={ev.source_ref}
+                                    >
+                                      {ev.concept} <ExternalLink size={11} />
+                                    </a>
+                                  ))}
+                                  {(ex.partial_resolution?.source_refs || []).slice(0, 3).map((ref, idx) => (
+                                    <a
+                                      key={`${ex.id}-ref-${idx}`}
+                                      href={buildSecEvidenceUrl(ex.filing_url, ref)}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inv-evidence-chip"
+                                    >
+                                      {ref.split(":").slice(-1)[0] || "SEC source"} <ExternalLink size={11} />
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
 
-                            {disputeOpenFor === Number(ex.id) && (
-                              <div className="inv-dispute-form">
-                                <textarea
-                                  rows={2}
-                                  placeholder="Ask a question or challenge this finding against SEC disclosures..."
-                                  value={disputeReason}
-                                  onChange={(e) => setDisputeReason(e.target.value)}
-                                  aria-label="Financial discussion comment"
-                                />
-                                <input
-                                  type="text"
-                                  placeholder="Optional SEC evidence references (comma-separated)..."
-                                  value={disputeEvidence}
-                                  onChange={(e) => setDisputeEvidence(e.target.value)}
-                                  aria-label="Optional supporting SEC evidence references"
-                                />
+                              {isAdmin && ex.resolution_id && ex.approval_status === "pending_human_approval" && (
+                                <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.6rem" }}>
+                                  <button
+                                    type="button"
+                                    className="primary-btn"
+                                    onClick={() => void submitDecision(ex.id, ex.resolution_id!, true)}
+                                  >
+                                    <Check size={14} /> Approve
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ghost-btn"
+                                    onClick={() => void submitDecision(ex.id, ex.resolution_id!, false)}
+                                  >
+                                    Reject
+                                  </button>
+                                </div>
+                              )}
+
+                              <div className="inv-dispute-section">
                                 <button
                                   type="button"
-                                  className="primary-btn"
-                                  onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, null)}
+                                  className="ghost-btn inv-dispute-btn"
+                                  onClick={() => {
+                                    const exId = Number(ex.id);
+                                    const next = disputeOpenFor === exId ? null : exId;
+                                    setDisputeOpenFor(next);
+                                  }}
                                 >
-                                  Post comment
+                                  <MessageSquareWarning size={14} />
+                                  {disputeOpenFor === Number(ex.id) ? "Cancel" : "Discuss / challenge"}
                                 </button>
-                              </div>
-                            )}
 
-                            {ex.disputes.length > 0 && (
-                              <div className="inv-dispute-thread">
-                                {ex.disputes.map((d) => {
-                                  const isAi = d.author_email === "ai-verifier@filingsignal";
-                                  return (
-                                    <div key={d.id} style={{ marginBottom: "0.45rem", fontSize: "0.86rem" }}>
-                                      <strong>{isAi ? "AI Verification Assistant" : "Visitor"}</strong>{" "}
-                                      <span className="muted">({d.status})</span>: {d.reason}
-                                      {!d.parent_id && (
-                                        <div style={{ display: "flex", gap: "0.4rem", marginTop: "0.25rem" }}>
-                                          <input
-                                            type="text"
-                                            placeholder="Reply..."
-                                            value={replyText[d.id] || ""}
-                                            onChange={(e) =>
-                                              setReplyText((prev) => ({ ...prev, [d.id]: e.target.value }))
-                                            }
-                                          />
-                                          <button
-                                            type="button"
-                                            className="ghost-btn"
-                                            onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, Number(d.id))}
-                                          >
-                                            Reply
-                                          </button>
+                                {disputeOpenFor === Number(ex.id) && (
+                                  <div className="inv-dispute-form">
+                                    <textarea
+                                      rows={2}
+                                      placeholder="Ask a question or challenge this finding against SEC disclosures..."
+                                      value={disputeReason}
+                                      onChange={(e) => setDisputeReason(e.target.value)}
+                                      aria-label="Financial discussion comment"
+                                    />
+                                    <input
+                                      type="text"
+                                      placeholder="Optional SEC evidence references (comma-separated)..."
+                                      value={disputeEvidence}
+                                      onChange={(e) => setDisputeEvidence(e.target.value)}
+                                      aria-label="Optional supporting SEC evidence references"
+                                    />
+                                    <button
+                                      type="button"
+                                      className="primary-btn"
+                                      onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, null)}
+                                    >
+                                      Post comment
+                                    </button>
+                                  </div>
+                                )}
+
+                                {ex.disputes.length > 0 && (
+                                  <div className="inv-dispute-thread">
+                                    {ex.disputes.map((d) => {
+                                      const isAi = d.author_email === "ai-verifier@filingsignal";
+                                      return (
+                                        <div key={d.id} style={{ marginBottom: "0.45rem", fontSize: "0.86rem" }}>
+                                          <strong>{isAi ? "AI Verification Assistant" : "Visitor"}</strong>{" "}
+                                          <span className="muted">({d.status})</span>: {d.reason}
+                                          {!d.parent_id && (
+                                            <div style={{ display: "flex", gap: "0.4rem", marginTop: "0.25rem" }}>
+                                              <input
+                                                type="text"
+                                                placeholder="Reply..."
+                                                value={replyText[d.id] || ""}
+                                                onChange={(e) =>
+                                                  setReplyText((prev) => ({ ...prev, [d.id]: e.target.value }))
+                                                }
+                                              />
+                                              <button
+                                                type="button"
+                                                className="ghost-btn"
+                                                onClick={() => void submitDispute(Number(ex.id), ex.resolution_id ? Number(ex.resolution_id) : null, Number(d.id))}
+                                              >
+                                                Reply
+                                              </button>
+                                            </div>
+                                          )}
                                         </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
+                            </div>
+                          )}
                         </article>
                       );
                     })}

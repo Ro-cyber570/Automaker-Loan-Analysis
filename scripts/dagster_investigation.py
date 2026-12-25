@@ -386,7 +386,11 @@ def call_ai_investigation(context: OpExecutionContext, unresolved_ctx: dict[str,
             "total_tokens": 0,
         }
 
-    if not os.environ.get("GROQ_API_KEY", "").strip():
+    cooldown_secs = float(target.get("ai_cooldown_seconds") or 0.0)
+    if cooldown_secs > 0:
+        raise RateLimitDeferredError("Groq provider cooldown active", cooldown_secs)
+
+    if os.environ.get("FILINGSIGNAL_DEMO_MODE") == "1" and not os.environ.get("GROQ_API_KEY", "").strip():
         partial = build_deterministic_partial_resolution(record, target["metric"], evidence)
         ev_ids = [k for k in evidence if evidence[k].value is not None][:2]
         if partial is not None:
@@ -421,10 +425,6 @@ def call_ai_investigation(context: OpExecutionContext, unresolved_ctx: dict[str,
             "tool_trace": [],
             "total_tokens": 0,
         }
-
-    cooldown_secs = float(target.get("ai_cooldown_seconds") or 0.0)
-    if cooldown_secs > 0:
-        raise RateLimitDeferredError("Groq provider cooldown active", cooldown_secs)
 
     toolbox = SecFilingToolbox(record, source_ref="sec_edgar_live")
     # Pass api_max_retries=1 so Dagster's RetryPolicy is the single retry layer (no retry multiplication).

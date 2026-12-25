@@ -28,4 +28,6 @@ jobs:
         env:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-        run: python scripts/ingest_company.py --refresh-ingested
+        run: |
+          python scripts/ingest_company.py --refresh-ingested
+          python scripts/sp500_discovery.py --lookback-days 14 --start-year 2021 --max-jobs 50

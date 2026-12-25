@@ -93,6 +93,8 @@ function getPool(connectionString) {
   return pool;
 }
 
+export const MAX_REPORTING_PAGE_SIZE = 2000;
+
 export async function readReportingView(connectionString, poolOverride = null) {
   const pool = poolOverride || getPool(connectionString);
   try {
@@ -110,6 +112,111 @@ export async function readReportingView(connectionString, poolOverride = null) {
         }
         throw innerErr;
       }
+    }
+    throw err;
+  }
+}
+
+export async function readReportingPage(connectionString, options = {}, poolOverride = null) {
+  const pool = poolOverride || getPool(connectionString);
+  const ciks = Array.isArray(options.ciks) ? options.ciks.filter(Boolean) : [];
+  const sics = Array.isArray(options.sics) ? options.sics.filter(Boolean) : [];
+  const startYear = Number.isInteger(options.startYear) ? options.startYear : null;
+  const endYear = Number.isInteger(options.endYear) ? options.endYear : null;
+  const limit = Math.min(
+    MAX_REPORTING_PAGE_SIZE,
+    Math.max(1, Number.isInteger(options.limit) ? options.limit : MAX_REPORTING_PAGE_SIZE)
+  );
+  const offset = Math.max(0, Number.isInteger(options.offset) ? options.offset : 0);
+
+  const clauses = [];
+  const params = [];
+  if (ciks.length) {
+    params.push(ciks);
+    clauses.push(`w.cik = ANY($${params.length}::text[])`);
+  }
+  if (sics.length) {
+    params.push(sics);
+    clauses.push(`w.sic = ANY($${params.length}::text[])`);
+  }
+  if (startYear !== null) {
+    params.push(startYear);
+    clauses.push(`w.fiscal_year >= $${params.length}`);
+  }
+  if (endYear !== null) {
+    params.push(endYear);
+    clauses.push(`w.fiscal_year <= $${params.length}`);
+  }
+  const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+
+  const summarySql = `
+    SELECT COUNT(*)::int AS total_rows,
+           COUNT(DISTINCT w.cik)::int AS total_companies,
+           MIN(w.fiscal_year)::int AS min_year,
+           MAX(w.fiscal_year)::int AS max_year
+      FROM public.v_watchlist_financials AS w
+      ${whereSql}
+  `;
+  const limitParam = params.length + 1;
+  const offsetParam = params.length + 2;
+  const pageSql = `
+    SELECT to_jsonb(w) || jsonb_build_object(
+      'original_current_debt_usd_m', w.current_debt_usd_m,
+      'original_capex_ytd_usd_m', w.capex_ytd_usd_m,
+      'original_capex_quarter_usd_m', w.capex_quarter_usd_m,
+      'original_cash_to_current_debt', w.cash_to_current_debt,
+      'original_free_cash_flow_usd_m', w.free_cash_flow_usd_m,
+      'original_debt_basis', w.debt_basis,
+      'original_capex_basis', w.capex_basis,
+      'original_data_status', w.data_status,
+      'current_debt_usd_m', e.effective_current_debt_usd_m,
+      'capex_ytd_usd_m', e.effective_capex_ytd_usd_m,
+      'capex_quarter_usd_m', e.effective_capex_quarter_usd_m,
+      'cash_to_current_debt', e.effective_cash_to_current_debt,
+      'free_cash_flow_usd_m', e.effective_free_cash_flow_usd_m,
+      'debt_basis', e.effective_debt_basis,
+      'capex_basis', e.effective_capex_basis,
+      'data_status', e.effective_data_status,
+      'debt_overlay_applied', e.debt_overlay_applied,
+      'capex_overlay_applied', e.capex_overlay_applied,
+      'overlay_resolution_id', e.overlay_resolution_id,
+      'overlay_source_run_id', e.overlay_source_run_id,
+      'overlay_reviewed_by', e.overlay_reviewed_by,
+      'overlay_reviewed_at', e.overlay_reviewed_at
+    ) AS observation
+    FROM public.v_watchlist_financials AS w
+    JOIN public.v_effective_company_quarterly_facts AS e
+      ON e.cik = w.cik AND e.fiscal_year = w.fiscal_year AND e.fiscal_quarter = w.fiscal_quarter
+    ${whereSql}
+    ORDER BY w.cik, w.fiscal_year, w.fiscal_quarter, w.sic
+    LIMIT $${limitParam} OFFSET $${offsetParam}
+  `;
+
+  try {
+    const [sumRes, pageRes] = await Promise.all([
+      pool.query(summarySql, params),
+      pool.query(pageSql, [...params, limit, offset]),
+    ]);
+    const summary = sumRes.rows[0] || { total_rows: 0, total_companies: 0, min_year: null, max_year: null };
+    return {
+      rows: pageRes.rows.map(({ observation }) => observation),
+      summary,
+      pagination: {
+        total: summary.total_rows,
+        limit,
+        offset,
+        has_more: offset + pageRes.rows.length < summary.total_rows,
+      },
+    };
+  } catch (err) {
+    if (err && err.code === "42P01") {
+      const all = await readReportingView(connectionString, poolOverride);
+      const sliced = all.slice(offset, offset + limit);
+      return {
+        rows: sliced,
+        summary: { total_rows: all.length, total_companies: new Set(all.map((r) => r.cik)).size, min_year: null, max_year: null },
+        pagination: { total: all.length, limit, offset, has_more: offset + sliced.length < all.length },
+      };
     }
     throw err;
   }

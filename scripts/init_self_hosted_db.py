@@ -89,6 +89,9 @@ def _apply_sql_schemas(cur: Any) -> None:
     load_sector_data.create_reporting_views(cur)
     exc_sql = (ROOT_DIR / "sql" / "exception_workflow_migrations.sql").read_text(encoding="utf-8")
     cur.execute(exc_sql)
+    sp500_path = ROOT_DIR / "sql" / "sp500_migrations.sql"
+    if sp500_path.exists():
+        cur.execute(sp500_path.read_text(encoding="utf-8"))
 
 
 def _seed_financial_data(cur: Any) -> int:

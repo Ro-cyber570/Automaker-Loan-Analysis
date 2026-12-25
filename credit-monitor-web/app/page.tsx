@@ -177,6 +177,8 @@ export default function Home() {
     [industryPicker, setIndustryPicker] = useState(false),
     [search, setSearch] = useState("");
   const [picker, setPicker] = useState(false),
+    [showMoreFilters, setShowMoreFilters] = useState(false),
+    [companyPage, setCompanyPage] = useState(0),
     [settings, setSettings] = useState(false),
     [info, setInfo] = useState(false),
     [mobile, setMobile] = useState(false),
@@ -1671,52 +1673,65 @@ export default function Home() {
                 />
               </label>
             </div>
-            <button className="filter-reset" onClick={reset}>
-              Reset
-            </button>
-            {refreshCompanies.length > 0 && (
-              <button type="button" className="button button-white" onClick={refreshSelectedYears}
-                disabled={ingestSubmitting}
-                title={`Refresh FY ${start}–${end} for ${refreshCompanies.map((company) => shortName(company.company)).join(", ")}`}>
-                <RefreshCw size={15} /> {ingestSubmitting ? "Queuing refresh…" : "Refresh selected years"}
-              </button>
-            )}
             <button
-              className={"toggle-pill " + (stripCaptive ? "active" : "")}
-              aria-pressed={stripCaptive}
-              onClick={() => setStripCaptive((v) => !v)}
-              title={captiveHelp}
-              aria-describedby="captive-finance-help"
+              type="button"
+              className={"toggle-pill " + (showMoreFilters ? "active" : "")}
+              aria-expanded={showMoreFilters}
+              onClick={() => setShowMoreFilters((v) => !v)}
             >
               <SlidersHorizontal size={14} />
-              Strip captive finance
-            </button>
-            <span id="captive-finance-help" className="sr-only">{captiveHelp}</span>
-            <button
-              className="button button-white"
-              onClick={() => {
-                setIngestError("");
-                setIngestOpen(true);
-              }}
-            >
-              <Plus size={15} />
-              Add company / sector
-            </button>
-            <button
-              className="button button-green save-button"
-              disabled={!data}
-              onClick={() => {
-                localStorage.setItem(
-                  "creditscope-watchlist",
-                  JSON.stringify(selected)
-                );
-                setToast("Company selection saved in this browser.");
-              }}
-            >
-              <Bookmark size={16} />
-              Save selection
+              More filters
             </button>
           </section>
+          {showMoreFilters && (
+            <div className="more-filters-panel" role="region" aria-label="Additional filters and actions">
+              <button className="filter-reset" onClick={reset}>
+                Reset
+              </button>
+              {refreshCompanies.length > 0 && (
+                <button type="button" className="button button-white" onClick={refreshSelectedYears}
+                  disabled={ingestSubmitting}
+                  title={`Refresh FY ${start}–${end} for ${refreshCompanies.map((company) => shortName(company.company)).join(", ")}`}>
+                  <RefreshCw size={15} /> {ingestSubmitting ? "Queuing refresh…" : "Refresh selected years"}
+                </button>
+              )}
+              <button
+                className={"toggle-pill " + (stripCaptive ? "active" : "")}
+                aria-pressed={stripCaptive}
+                onClick={() => setStripCaptive((v) => !v)}
+                title={captiveHelp}
+                aria-describedby="captive-finance-help"
+              >
+                <SlidersHorizontal size={14} />
+                Strip captive finance
+              </button>
+              <span id="captive-finance-help" className="sr-only">{captiveHelp}</span>
+              <button
+                className="button button-white"
+                onClick={() => {
+                  setIngestError("");
+                  setIngestOpen(true);
+                }}
+              >
+                <Plus size={15} />
+                Add company / sector
+              </button>
+              <button
+                className="button button-green save-button"
+                disabled={!data}
+                onClick={() => {
+                  localStorage.setItem(
+                    "creditscope-watchlist",
+                    JSON.stringify(selected)
+                  );
+                  setToast("Company selection saved in this browser.");
+                }}
+              >
+                <Bookmark size={16} />
+                Save selection
+              </button>
+            </div>
+          )}
           {ingestNotice && <p className="section-callout" role="status" style={{ whiteSpace: "pre-line" }}>{ingestNotice}</p>}
           <div className="context-line">
             <span>
@@ -1856,6 +1871,28 @@ export default function Home() {
             <>
               {view === "overview" && (
                 <>
+                  <section className="kpi-strip" aria-label="Key portfolio metrics">
+                    <div className="kpi-card">
+                      <span className="kpi-label">Companies</span>
+                      <strong className="kpi-value">{(data as unknown as { summary?: { total_companies?: number } })?.summary?.total_companies ?? latest.length}</strong>
+                      <span className="kpi-sub">{new Set(rows.map((r) => r.sic)).size} industries · {latest.length} in view</span>
+                    </div>
+                    <div className="kpi-card">
+                      <span className="kpi-label">Review signals</span>
+                      <strong className="kpi-value" style={{ color: alerts.length ? "var(--text-amber)" : "var(--text-green)" }}>{alerts.length}</strong>
+                      <span className="kpi-sub">{new Set(alerts.map((a) => a.row.cik)).size} issuers flagged</span>
+                    </div>
+                    <div className="kpi-card">
+                      <span className="kpi-label">Mapping clean</span>
+                      <strong className="kpi-value">{percent}%</strong>
+                      <span className="kpi-sub">{rows.length - reviewRows.length} / {rows.length} rows</span>
+                    </div>
+                    <div className="kpi-card">
+                      <span className="kpi-label">Latest period</span>
+                      <strong className="kpi-value">{latestDate || "—"}</strong>
+                      <span className="kpi-sub">FY {start}–{end}</span>
+                    </div>
+                  </section>
                   <div className="dashboard-grid">
                     <section className="panel main-chart">
                       <div className="panel-heading">
@@ -2118,23 +2155,19 @@ export default function Home() {
                           <span className="rule-chip" key={`${label}-${index}`}>{label}</span>
                         ))}
                       </div>
-                      <div className="queue-items">
-                        {alerts.map((a) => (
+                      <div className="signal-compact-list">
+                        {alerts.slice(0, 10).map((a) => (
                           <button
-                            className="queue-item"
+                            className="signal-compact-row"
                             key={a.row.cik + a.kind}
                             onClick={() => setFocused(a.row)}
+                            title={`${a.title}: ${a.detail}`}
                           >
-                            <div className="queue-item-top">
-                              <strong>{shortName(a.row.company)}</strong>
-                              <span className="signal-tag">{a.isNew ? "New this quarter" : "Review"}</span>
-                            </div>
-                            <p>{a.title}</p>
-                            <small>{a.detail}</small>
-                            <span className="queue-period">
-                              FY {a.row.fiscal_year} · Q{a.row.fiscal_quarter}
-                              <ChevronRight size={14} />
-                            </span>
+                            <strong>{shortName(a.row.company)}</strong>
+                            <span>{a.title}</span>
+                            <span className="mono">{a.kind === "cash_drop" ? "Cash Δ" : a.kind === "low_coverage" ? "Cov <1×" : "OCF <0"}</span>
+                            <span className="mono">FY{a.row.fiscal_year} Q{a.row.fiscal_quarter}</span>
+                            <span className="signal-tag">{a.isNew ? "New" : "Review"}</span>
                           </button>
                         ))}
                         {!alerts.length && (
@@ -2321,12 +2354,41 @@ export default function Home() {
               )}
               {view === "companies" && (
                 <>
-                  <div className="section-callout">
-                    <Building2 size={20} />
-                    <p>
-                      <strong>Your selection controls the analysis.</strong>{" "}
-                      Each row shows the latest loaded observation within your filters. Switch to All loaded companies to include unranked history.
-                    </p>
+                  <div className="more-filters-panel" style={{ justifyContent: "space-between" }}>
+                    <span className="mono" style={{ fontSize: "12px", color: "var(--muted)" }}>
+                      Showing {table.length} issuers · Universe:{" "}
+                      {(data as unknown as { summary?: { total_companies?: number } })?.summary?.total_companies ?? directory.length} companies
+                      {((data as unknown as { pagination?: { has_more?: boolean } })?.pagination?.has_more || companyPage > 0) &&
+                        ` · Page ${companyPage + 1}`}
+                    </span>
+                    <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                      {companyPage > 0 && (
+                        <button
+                          type="button"
+                          className="button button-white"
+                          onClick={() => {
+                            const next = Math.max(0, companyPage - 1);
+                            setCompanyPage(next);
+                            void readData({ limit: 500, offset: next * 500 });
+                          }}
+                        >
+                          Prev
+                        </button>
+                      )}
+                      {(data as unknown as { pagination?: { has_more?: boolean } })?.pagination?.has_more && (
+                        <button
+                          type="button"
+                          className="button button-white"
+                          onClick={() => {
+                            const next = companyPage + 1;
+                            setCompanyPage(next);
+                            void readData({ limit: 500, offset: next * 500 });
+                          }}
+                        >
+                          Next
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <CompanyTable
                     table={table}

@@ -222,6 +222,26 @@ def _resolve_cash_companyfacts(concepts, cik, accession, period_end):
     return None, "", ""
 
 
+def _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags, *, skip_tags=()):
+    """Sum non-debt current liabilities without double-counting aggregate vs child tags."""
+    skip = set(skip_tags)
+    vals = {}
+    for tag in non_debt_tags:
+        if tag in skip:
+            continue
+        v = _instant_fact(concepts, tag, accession, period_end)
+        if v is not None and v >= 0:
+            vals[tag] = v
+    # Avoid double-counting AP+Accrued aggregate alongside its components
+    if "AccountsPayableAndAccruedLiabilitiesCurrent" in vals and (
+        "AccountsPayableCurrent" in vals or "AccruedLiabilitiesCurrent" in vals
+    ):
+        vals.pop("AccountsPayableAndAccruedLiabilitiesCurrent")
+    if "ContractWithCustomerLiabilityCurrent" in vals and "DeferredRevenueCurrent" in vals:
+        vals.pop("DeferredRevenueCurrent")
+    return sum(vals.values(), Decimal(0)), bool(vals)
+
+
 def _resolve_debt_companyfacts(concepts, accession, period_end):
     total_tags = data.MAPPINGS["debt_rules"]["total_tags"]
     totals = {}
@@ -234,38 +254,44 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
         return val, sorted(tags)[0], "consolidated_current_debt", ""
     if totals:
         return None, "", "", "conflicting consolidated current debt totals"
-    # Additive or zero-debt reconciliation against LiabilitiesCurrent using standard non-debt lines
+    # Additive or zero-debt reconciliation against LiabilitiesCurrent using disjoint component sets
     liab_cur = _instant_fact(concepts, "LiabilitiesCurrent", accession, period_end)
     if liab_cur is not None and liab_cur >= 0:
-        debt_parts = {}
-        for tag in data.MAPPINGS["debt_rules"]["additive_tags"]:
-            v = _instant_fact(concepts, tag, accession, period_end)
-            if v is not None and v >= 0:
-                debt_parts[tag] = v
         non_debt_tags = data.MAPPINGS["debt_rules"]["non_debt_current_liability_tags"]
         ambiguous_tags = set(data.MAPPINGS["debt_rules"]["ambiguous_other_liability_tags"])
-        if debt_parts:
-            non_debt = Decimal(0)
-            for tag in non_debt_tags:
+        disjoint_sets = [
+            ("ShortTermBorrowings", "LongTermDebtAndCapitalLeaseObligationsCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "NotesPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtAndFinanceLeasesCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "NotesPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtCurrent", "FinanceLeaseLiabilityCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "NotesPayableCurrent"),
+        ]
+        non_debt, _ = _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags)
+        reconciled = {}
+        for dset in disjoint_sets:
+            parts = {}
+            for tag in dset:
                 v = _instant_fact(concepts, tag, accession, period_end)
                 if v is not None and v >= 0:
-                    non_debt += v
-            debt_sum = sum(debt_parts.values())
-            if debt_sum + non_debt == liab_cur:
-                return debt_sum, "+".join(sorted(debt_parts)), "additive_current_debt", ""
-        else:
-            strict_non_debt = Decimal(0)
-            found_non_debt = False
-            for tag in non_debt_tags:
-                if tag in ambiguous_tags:
-                    if _instant_fact(concepts, tag, accession, period_end) is not None:
-                        found_non_debt = False
-                        break
-                    continue
-                v = _instant_fact(concepts, tag, accession, period_end)
-                if v is not None and v >= 0:
-                    strict_non_debt += v
-                    found_non_debt = True
+                    parts[tag] = v
+            if parts:
+                debt_sum = sum(parts.values())
+                if debt_sum + non_debt == liab_cur:
+                    reconciled.setdefault(debt_sum, "+".join(sorted(parts)))
+        if len(reconciled) == 1:
+            debt_sum, tags_str = next(iter(reconciled.items()))
+            return debt_sum, tags_str, "additive_current_debt", ""
+        if len(reconciled) > 1:
+            return None, "", "", "conflicting additive current debt reconciliations"
+
+        has_any_debt_tag = any(
+            _instant_fact(concepts, tag, accession, period_end) is not None
+            for tag in data.MAPPINGS["debt_rules"]["additive_tags"]
+        )
+        if not has_any_debt_tag:
+            strict_non_debt, found_non_debt = _disjoint_non_debt_sum(
+                concepts, accession, period_end, non_debt_tags, skip_tags=ambiguous_tags
+            )
+            if any(_instant_fact(concepts, tag, accession, period_end) is not None for tag in ambiguous_tags):
+                found_non_debt = False
             ltd_total = _instant_fact(concepts, "LongTermDebt", accession, period_end)
             ltd_noncur = _instant_fact(concepts, "LongTermDebtNoncurrent", accession, period_end)
             ltd_ok = (ltd_total is None or ltd_noncur is None or ltd_total == ltd_noncur)
@@ -379,7 +405,7 @@ def _build_company_rows(submissions, companyfacts, start_year, end_year, agent, 
             capex_src_accn, capex_src_date, capex_src_url = None, None, None
             for entry in data.CAPEX_ENTRIES:
                 val = _ytd_fact(concepts, entry["tag"], accn, period_end, q)
-                if val is not None:
+                if val is not None and val >= 0:
                     capex, capex_tag, capex_basis = val, entry["tag"], entry["basis"]
                     capex_src_accn, capex_src_date, capex_src_url = accn, item["filing_date"], filing_url
                     break
@@ -518,7 +544,8 @@ def load_company(url, cik, rows, audit_items, run_id):
     import psycopg
 
     sig = f"company-ingest:{cik}"
-    with psycopg.connect(url, sslmode="require", connect_timeout=30) as conn:
+    connect_kwargs = {"connect_timeout": 30} if "sslmode=disable" in url else {"sslmode": "require", "connect_timeout": 30}
+    with psycopg.connect(url, **connect_kwargs) as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout='120s'")
             cur.execute("SET LOCAL lock_timeout='30s'")
