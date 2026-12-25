@@ -260,9 +260,9 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
         non_debt_tags = data.MAPPINGS["debt_rules"]["non_debt_current_liability_tags"]
         ambiguous_tags = set(data.MAPPINGS["debt_rules"]["ambiguous_other_liability_tags"])
         disjoint_sets = [
-            ("ShortTermBorrowings", "LongTermDebtAndCapitalLeaseObligationsCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "NotesPayableCurrent"),
-            ("ShortTermBorrowings", "LongTermDebtAndFinanceLeasesCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "NotesPayableCurrent"),
-            ("ShortTermBorrowings", "LongTermDebtCurrent", "FinanceLeaseLiabilityCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "NotesPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtAndCapitalLeaseObligationsCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtAndFinanceLeasesCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtCurrent", "FinanceLeaseLiabilityCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
         ]
         non_debt, _ = _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags)
         reconciled = {}

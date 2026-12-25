@@ -112,6 +112,7 @@ def poll_loop(
     poll_interval: float = 2.0,
     lease_seconds: int = 300,
     max_jobs: int | None = None,
+    max_comments: int = 10,
     fsds_dir: str = "",
 ) -> int:
     """Poll investigation_jobs continuously until max_jobs processed or KeyboardInterrupt."""
@@ -130,10 +131,10 @@ def poll_loop(
         if max_jobs is not None:
             break
         time.sleep(poll_interval)
-    if max_jobs is not None and processed < max_jobs:
+    if max_comments > 0:
         import psycopg
         with psycopg.connect(dsn) as conn:
-            resumed = resume_deferred_comment_assessments(conn, max_comments=max_jobs - processed)
+            resumed = resume_deferred_comment_assessments(conn, max_comments=max_comments)
             if resumed:
                 print(f"[{worker_id}] resumed {resumed} deferred visitor comment assessment(s)", flush=True)
     return processed
@@ -146,6 +147,7 @@ if __name__ == "__main__":
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--lease-seconds", type=int, default=300)
     parser.add_argument("--max-jobs", type=int, default=None)
+    parser.add_argument("--max-comments", type=int, default=10)
     parser.add_argument("--fsds-dir", default="")
     args = parser.parse_args()
     if not args.dsn:
@@ -156,5 +158,6 @@ if __name__ == "__main__":
         poll_interval=args.poll_interval,
         lease_seconds=args.lease_seconds,
         max_jobs=args.max_jobs,
+        max_comments=args.max_comments,
         fsds_dir=args.fsds_dir,
     )

@@ -186,6 +186,84 @@ class Sp500PipelineTests(unittest.TestCase):
         self.assertIsNone(val2)
         self.assertIn("requires review", err2)
 
+    def test_batch_deterministic_reit_capex_and_trade_ap_negative_controls(self):
+        import batch_investigate as bi
+
+        # 1. AccountsPayableTradeCurrent enables exact LiabilitiesCurrent reconciliation (Abbott-style)
+        payload_debt = {
+            "facts": {
+                "us-gaap": {
+                    "LiabilitiesCurrent": {"units": {"USD": [{"accn": "a1", "end": "2025-03-31", "val": 12462000000}]}},
+                    "LongTermDebtCurrent": {"units": {"USD": [{"accn": "a1", "end": "2025-03-31", "val": 756000000}]}},
+                    "ShortTermBorrowings": {"units": {"USD": [{"accn": "a1", "end": "2025-03-31", "val": 199000000}]}},
+                    "AccountsPayableTradeCurrent": {"units": {"USD": [{"accn": "a1", "end": "2025-03-31", "val": 11507000000}]}},
+                }
+            }
+        }
+        rec = bi._build_record_from_payload(payload_debt, "0000001800", "a1", "2025-03-31")
+        val_m, tags, basis, rule_id = bi._resolve_deterministic_for_exception(
+            payload=payload_debt,
+            record=rec,
+            cik="0000001800",
+            accession="a1",
+            period_end="2025-03-31",
+            quarter=1,
+            metric="current_debt_usd_m",
+            sector_profile="industrial",
+        )
+        self.assertEqual(float(val_m), 955.0)
+        self.assertEqual(rule_id, "CD-SUM-002")
+
+        # 2. REIT CapEx single-concept recovery vs negative control when both tags exist
+        payload_reit = {
+            "facts": {
+                "us-gaap": {
+                    "PaymentsForCapitalImprovements": {"units": {"USD": [{"accn": "r1", "start": "2025-01-01", "end": "2025-03-31", "val": 50000000}]}},
+                }
+            }
+        }
+        rec_reit = bi._build_record_from_payload(payload_reit, "0000034903", "r1", "2025-03-31")
+        val_r, _, basis_r, rule_r = bi._resolve_deterministic_for_exception(
+            payload=payload_reit,
+            record=rec_reit,
+            cik="0000034903",
+            accession="r1",
+            period_end="2025-03-31",
+            quarter=1,
+            metric="capex_ytd_usd_m",
+            sector_profile="reit",
+        )
+        self.assertEqual(float(val_r), 50.0)
+        self.assertEqual(rule_r, "CAPEX-REIT-001")
+
+        # Negative control: non-REIT must not use REIT CapEx rule, and REIT with both tags must abstain
+        val_ind, _, _, _ = bi._resolve_deterministic_for_exception(
+            payload=payload_reit,
+            record=rec_reit,
+            cik="0000034903",
+            accession="r1",
+            period_end="2025-03-31",
+            quarter=1,
+            metric="capex_ytd_usd_m",
+            sector_profile="industrial",
+        )
+        self.assertIsNone(val_ind)
+
+        payload_reit["facts"]["us-gaap"]["PaymentsToDevelopRealEstateAssets"] = {
+            "units": {"USD": [{"accn": "r1", "start": "2025-01-01", "end": "2025-03-31", "val": 25000000}]}
+        }
+        val_both, _, _, _ = bi._resolve_deterministic_for_exception(
+            payload=payload_reit,
+            record=rec_reit,
+            cik="0000034903",
+            accession="r1",
+            period_end="2025-03-31",
+            quarter=1,
+            metric="capex_ytd_usd_m",
+            sector_profile="reit",
+        )
+        self.assertIsNone(val_both)
+
 
 if __name__ == "__main__":
     unittest.main()

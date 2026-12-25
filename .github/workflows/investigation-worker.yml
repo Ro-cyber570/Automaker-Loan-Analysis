@@ -21,7 +21,15 @@ on:
       max_jobs:
         description: Maximum queued jobs to process per run
         type: string
-        default: '3'
+        default: '25'
+      max_comments:
+        description: Maximum deferred anonymous comments to assess per run
+        type: string
+        default: '5'
+      run_deterministic_batch:
+        description: Run bulk deterministic recovery before queued AI jobs
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -54,16 +62,21 @@ jobs:
           GROQ_PROMPT_TOKEN_BUDGET: '5500'
           ENQUEUE_RECOVERY: ${{ inputs.enqueue_from_recovery_queue }}
           MAX_JOBS: ${{ inputs.max_jobs }}
+          MAX_COMMENTS: ${{ inputs.max_comments || '5' }}
+          RUN_DET_BATCH: ${{ inputs.run_deterministic_batch }}
         shell: bash
         run: |
           if [ -z "$INVESTIGATION_DB_URL" ]; then
             echo "TEST_POSTGRES_URL secret is not configured for staging" >&2
             exit 1
           fi
+          if [ "$RUN_DET_BATCH" = "true" ]; then
+            python scripts/batch_investigate.py --mode deterministic --limit 250
+          fi
           if [ "$ENQUEUE_RECOVERY" = "true" ]; then
             python -c "import os, sys, psycopg; sys.path.insert(0, 'scripts'); from investigation_queue import enqueue_recovery_queue_exceptions; conn = psycopg.connect(os.environ['INVESTIGATION_DB_URL']); print(len(enqueue_recovery_queue_exceptions(conn, limit=int(os.environ['MAX_JOBS'])))); conn.close()"
           fi
-          python scripts/investigation_worker.py --max-jobs "$MAX_JOBS" --worker-id "gha-staging-${GITHUB_RUN_ID}" --fsds-dir ""
+          python scripts/investigation_worker.py --max-jobs "$MAX_JOBS" --max-comments "$MAX_COMMENTS" --worker-id "gha-staging-${GITHUB_RUN_ID}" --fsds-dir ""
 
   investigate-production:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target_env == 'production')
@@ -87,14 +100,19 @@ jobs:
           GROQ_TOOL_TOKEN_BUDGET: '2500'
           GROQ_PROMPT_TOKEN_BUDGET: '5500'
           ENQUEUE_RECOVERY: ${{ inputs.enqueue_from_recovery_queue || 'false' }}
-          MAX_JOBS: ${{ inputs.max_jobs || '3' }}
+          MAX_JOBS: ${{ inputs.max_jobs || '25' }}
+          MAX_COMMENTS: ${{ inputs.max_comments || '5' }}
+          RUN_DET_BATCH: ${{ inputs.run_deterministic_batch || 'true' }}
         shell: bash
         run: |
           if [ -z "$INVESTIGATION_DB_URL" ]; then
             echo "NEON_DATABASE_URL secret is not configured for production" >&2
             exit 1
           fi
+          if [ "$RUN_DET_BATCH" = "true" ]; then
+            python scripts/batch_investigate.py --mode deterministic --limit 250
+          fi
           if [ "$ENQUEUE_RECOVERY" = "true" ]; then
             python -c "import os, sys, psycopg; sys.path.insert(0, 'scripts'); from investigation_queue import enqueue_recovery_queue_exceptions; conn = psycopg.connect(os.environ['INVESTIGATION_DB_URL']); print(len(enqueue_recovery_queue_exceptions(conn, limit=int(os.environ['MAX_JOBS'])))); conn.close()"
           fi
-          python scripts/investigation_worker.py --max-jobs "$MAX_JOBS" --worker-id "gha-production-${GITHUB_RUN_ID}" --fsds-dir ""
+          python scripts/investigation_worker.py --max-jobs "$MAX_JOBS" --max-comments "$MAX_COMMENTS" --worker-id "gha-production-${GITHUB_RUN_ID}" --fsds-dir ""
