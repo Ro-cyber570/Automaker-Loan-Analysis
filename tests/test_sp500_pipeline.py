@@ -264,6 +264,54 @@ class Sp500PipelineTests(unittest.TestCase):
         )
         self.assertIsNone(val_both)
 
+    def test_parent_child_non_debt_reconciliation_and_adversarial_controls(self):
+        # 1. Parent AccruedLiabilitiesCurrent + footnote children (STZ pattern) -> exact match
+        stz_concepts = {
+            "LiabilitiesCurrent": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 2689800000}]}},
+            "AccountsPayableCurrent": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 960200000}]}},
+            "AccruedLiabilitiesCurrent": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 854000000}]}},
+            "EmployeeRelatedLiabilitiesCurrent": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 146700000}]}},
+            "OperatingLeaseLiabilityCurrent": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 101900000}]}},
+            "LongTermDebtCurrent": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 603600000}]}},
+            "ShortTermBorrowings": {"units": {"USD": [{"accn": "s1", "end": "2026-02-28", "val": 272000000}]}},
+        }
+        val, tags, basis, err = ic._resolve_debt_companyfacts(stz_concepts, "s1", "2026-02-28")
+        self.assertEqual(float(val), 875600000.0)
+        self.assertEqual(err, "")
+
+        # 2. ShortTermBorrowings already includes CommercialPaper (BF.B pattern) -> no double-counting
+        bfb_concepts = {
+            "LiabilitiesCurrent": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 1232000000}]}},
+            "AccountsPayableAndOtherAccruedLiabilitiesCurrent": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 795000000}]}},
+            "AccountsPayableTradeCurrent": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 214000000}]}},
+            "AccruedLiabilitiesCurrent": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 581000000}]}},
+            "AccruedIncomeTaxesCurrent": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 18000000}]}},
+            "LongTermDebtCurrent": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 351000000}]}},
+            "ShortTermBorrowings": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 68000000}]}},
+            "CommercialPaper": {"units": {"USD": [{"accn": "b1", "end": "2026-04-30", "val": 68000000}]}},
+        }
+        val_b, _, _, err_b = ic._resolve_debt_companyfacts(bfb_concepts, "b1", "2026-04-30")
+        self.assertEqual(float(val_b), 419000000.0)
+        self.assertEqual(err_b, "")
+
+        # 3. Adversarial: conflicting subsets producing different debt totals must be rejected (None)
+        conflict_concepts = {
+            "LiabilitiesCurrent": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 200}]}},
+            "AccountsPayableCurrent": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 100}]}},
+            "AccruedLiabilitiesCurrent": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 50}]}},
+            "EmployeeRelatedLiabilitiesCurrent": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 10}]}},
+            "LongTermDebtCurrent": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 40}]}},
+            "CommercialPaper": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 10}]}},
+            "ShortTermBorrowings": {"units": {"USD": [{"accn": "c1", "end": "2026-03-31", "val": 10}]}},
+        }
+        # Note: 40 + 10 + (100+50) = 200 AND 40 + 10 + 10 + (100+50-10)? Here 40+10+10+140=200 (granular=160 -> 220; toplevel=150 -> 40+10+150=200 AND 40+10+10+150=210)
+        # Force an actual 2-debt-sum ambiguity: toplevel=150 (debt=50) vs granular=140 (debt=60)
+        conflict_concepts["AccruedLiabilitiesCurrent"]["units"]["USD"][0]["val"] = 40
+        # Now granular = 100 + 40 + 10 = 150 (debt 40+10=50 -> 200), toplevel = 100 + 40 = 140 (debt 40+10+10=60 -> 200)!
+        val_c, _, _, err_c = ic._resolve_debt_companyfacts(conflict_concepts, "c1", "2026-03-31")
+        self.assertIsNone(val_c)
+        self.assertIn("conflicting", err_c)
+
 
 if __name__ == "__main__":
     unittest.main()

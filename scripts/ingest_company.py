@@ -222,8 +222,60 @@ def _resolve_cash_companyfacts(concepts, cik, accession, period_end):
     return None, "", ""
 
 
-def _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags, *, skip_tags=()):
-    """Sum non-debt current liabilities without double-counting aggregate vs child tags."""
+_NON_DEBT_PARENT_CHILDREN = {
+    "AccountsPayableAndAccruedLiabilitiesCurrent": {
+        "AccountsPayableCurrent", "AccountsPayableTradeCurrent", "AccountsPayableOtherCurrent",
+        "AccruedLiabilitiesCurrent", "OtherAccruedLiabilitiesCurrent", "EmployeeRelatedLiabilitiesCurrent",
+        "AccruedSalariesCurrent", "AccruedBonusesCurrent", "AccruedMarketingCostsCurrent",
+        "AccruedAdvertisingCurrent", "AccruedProfessionalFeesCurrent", "AccruedRoyaltiesCurrent",
+        "AccruedInsuranceCurrent", "AccruedIncomeTaxesCurrent", "TaxesPayableCurrent",
+        "InterestPayableCurrent", "DividendsPayableCurrent",
+    },
+    "AccountsPayableAndOtherAccruedLiabilitiesCurrent": {
+        "AccountsPayableCurrent", "AccountsPayableTradeCurrent", "AccountsPayableOtherCurrent",
+        "AccruedLiabilitiesCurrent", "OtherAccruedLiabilitiesCurrent",
+    },
+    "AccruedLiabilitiesAndOtherLiabilitiesCurrent": {
+        "AccruedLiabilitiesCurrent", "OtherAccruedLiabilitiesCurrent", "OtherLiabilitiesCurrent",
+        "EmployeeRelatedLiabilitiesCurrent", "AccruedIncomeTaxesCurrent", "OperatingLeaseLiabilityCurrent",
+        "ContractWithCustomerLiabilityCurrent", "InterestPayableCurrent", "DividendsPayableCurrent",
+        "DerivativeLiabilitiesCurrent", "AccruedMarketingCostsCurrent", "SalesAndExciseTaxPayableCurrent",
+    },
+    "AccruedExpensesAndOtherCurrentLiabilities": {
+        "AccruedLiabilitiesCurrent", "OtherAccruedLiabilitiesCurrent", "OtherLiabilitiesCurrent",
+        "EmployeeRelatedLiabilitiesCurrent", "AccruedIncomeTaxesCurrent", "OperatingLeaseLiabilityCurrent",
+        "ContractWithCustomerLiabilityCurrent", "InterestPayableCurrent", "DividendsPayableCurrent",
+        "DerivativeLiabilitiesCurrent", "AccruedMarketingCostsCurrent", "SalesAndExciseTaxPayableCurrent",
+    },
+    "AccruedExpensesAndOtherLiabilitiesCurrent": {
+        "AccruedLiabilitiesCurrent", "OtherAccruedLiabilitiesCurrent", "OtherLiabilitiesCurrent",
+        "EmployeeRelatedLiabilitiesCurrent", "AccruedIncomeTaxesCurrent", "OperatingLeaseLiabilityCurrent",
+    },
+    "AccruedLiabilitiesCurrent": {
+        "EmployeeRelatedLiabilitiesCurrent", "AccruedEmployeeBenefitsCurrent", "AccruedBonusesCurrent",
+        "AccruedSalesCommissionCurrent", "AccruedSalariesCurrent", "OtherAccruedLiabilitiesCurrent",
+        "AccruedIncomeTaxesCurrent", "AccrualForTaxesOtherThanIncomeTaxesCurrent", "TaxesPayableCurrent",
+        "SalesAndExciseTaxPayableCurrent", "OperatingLeaseLiabilityCurrent", "ContractWithCustomerLiabilityCurrent",
+        "ContractWithCustomerRefundLiabilityCurrent", "InterestPayableCurrent", "DividendsPayableCurrent",
+        "DerivativeLiabilitiesCurrent", "AccruedMarketingCostsCurrent", "AccruedAdvertisingCurrent",
+        "AccruedProfessionalFeesCurrent", "AccruedRoyaltiesCurrent", "AccruedInsuranceCurrent",
+        "RestructuringReserveCurrent", "ProductWarrantyAccrualClassifiedCurrent",
+    },
+    "OtherAccruedLiabilitiesCurrent": {
+        "OperatingLeaseLiabilityCurrent", "AccruedIncomeTaxesCurrent", "InterestPayableCurrent",
+        "DividendsPayableCurrent", "DerivativeLiabilitiesCurrent", "RestructuringReserveCurrent",
+    },
+    "OtherLiabilitiesCurrent": {
+        "OtherSundryLiabilitiesCurrent", "OperatingLeaseLiabilityCurrent",
+        "DerivativeLiabilitiesCurrent", "ContractWithCustomerLiabilityCurrent",
+    },
+    "ContractWithCustomerLiabilityCurrent": {"DeferredRevenueCurrent", "DeferredIncomeCurrent"},
+    "EmployeeRelatedLiabilitiesCurrent": {"AccruedSalariesCurrent", "AccruedBonusesCurrent", "AccruedEmployeeBenefitsCurrent"},
+}
+
+
+def _disjoint_non_debt_candidates(concepts, accession, period_end, non_debt_tags, *, skip_tags=()):
+    """Generate distinct valid non-debt current liability sums (parent-subtotal vs granular)."""
     skip = set(skip_tags)
     vals = {}
     for tag in non_debt_tags:
@@ -232,14 +284,57 @@ def _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags, *, sk
         v = _instant_fact(concepts, tag, accession, period_end)
         if v is not None and v >= 0:
             vals[tag] = v
-    # Avoid double-counting AP+Accrued aggregate alongside its components
-    if "AccountsPayableAndAccruedLiabilitiesCurrent" in vals and (
-        "AccountsPayableCurrent" in vals or "AccruedLiabilitiesCurrent" in vals
+    if not vals:
+        return []
+
+    candidates: set[Decimal] = set()
+
+    # Mode A: Granular (existing behavior: pop aggregate AP+Accrued when children exist)
+    granular = dict(vals)
+    if "AccountsPayableAndAccruedLiabilitiesCurrent" in granular and (
+        "AccountsPayableCurrent" in granular or "AccruedLiabilitiesCurrent" in granular
     ):
-        vals.pop("AccountsPayableAndAccruedLiabilitiesCurrent")
-    if "ContractWithCustomerLiabilityCurrent" in vals and "DeferredRevenueCurrent" in vals:
-        vals.pop("DeferredRevenueCurrent")
-    return sum(vals.values(), Decimal(0)), bool(vals)
+        granular.pop("AccountsPayableAndAccruedLiabilitiesCurrent")
+    if "AccountsPayableAndOtherAccruedLiabilitiesCurrent" in granular and (
+        "AccountsPayableTradeCurrent" in granular or "AccountsPayableCurrent" in granular or "AccruedLiabilitiesCurrent" in granular
+    ):
+        granular.pop("AccountsPayableAndOtherAccruedLiabilitiesCurrent")
+    if "ContractWithCustomerLiabilityCurrent" in granular and "DeferredRevenueCurrent" in granular:
+        granular.pop("DeferredRevenueCurrent")
+    candidates.add(sum(granular.values(), Decimal(0)))
+
+    # Mode B: Top-level Balance Sheet subtotals (drop footnote children when parent subtotal is present)
+    toplevel = dict(vals)
+    for parent, children in _NON_DEBT_PARENT_CHILDREN.items():
+        if parent in toplevel:
+            for child in children:
+                toplevel.pop(child, None)
+    candidates.add(sum(toplevel.values(), Decimal(0)))
+
+    # Mode C: Top-level keeping AccruedIncomeTaxesCurrent / DividendsPayableCurrent (common separate BS lines)
+    toplevel_with_tax_div = dict(vals)
+    for parent, children in _NON_DEBT_PARENT_CHILDREN.items():
+        if parent in toplevel_with_tax_div:
+            for child in children:
+                if child not in ("AccruedIncomeTaxesCurrent", "DividendsPayableCurrent", "OperatingLeaseLiabilityCurrent"):
+                    toplevel_with_tax_div.pop(child, None)
+    candidates.add(sum(toplevel_with_tax_div.values(), Decimal(0)))
+
+    # Mode D: Granular without OperatingLeaseLiabilityCurrent when OtherAccrued/Accrued/OtherLiabilities is present
+    if "OperatingLeaseLiabilityCurrent" in granular and any(
+        t in granular for t in ("OtherAccruedLiabilitiesCurrent", "AccruedLiabilitiesCurrent", "OtherLiabilitiesCurrent")
+    ):
+        no_lease = dict(granular)
+        no_lease.pop("OperatingLeaseLiabilityCurrent", None)
+        candidates.add(sum(no_lease.values(), Decimal(0)))
+
+    return sorted(candidates)
+
+
+def _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags, *, skip_tags=()):
+    """Sum non-debt current liabilities without double-counting aggregate vs child tags."""
+    cands = _disjoint_non_debt_candidates(concepts, accession, period_end, non_debt_tags, skip_tags=skip_tags)
+    return (cands[0], True) if cands else (Decimal(0), False)
 
 
 def _resolve_debt_companyfacts(concepts, accession, period_end):
@@ -261,10 +356,12 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
         ambiguous_tags = set(data.MAPPINGS["debt_rules"]["ambiguous_other_liability_tags"])
         disjoint_sets = [
             ("ShortTermBorrowings", "LongTermDebtAndCapitalLeaseObligationsCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtAndCapitalLeaseObligationsCurrent", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
             ("ShortTermBorrowings", "LongTermDebtAndFinanceLeasesCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
             ("ShortTermBorrowings", "LongTermDebtCurrent", "FinanceLeaseLiabilityCurrent", "CommercialPaper", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
+            ("ShortTermBorrowings", "LongTermDebtCurrent", "FinanceLeaseLiabilityCurrent", "ConvertibleDebtCurrent", "ConvertibleNotesPayableCurrent", "NotesPayableCurrent", "NotesAndLoansPayableCurrent", "LoansPayableCurrent"),
         ]
-        non_debt, _ = _disjoint_non_debt_sum(concepts, accession, period_end, non_debt_tags)
+        non_debt_cands = _disjoint_non_debt_candidates(concepts, accession, period_end, non_debt_tags)
         reconciled = {}
         for dset in disjoint_sets:
             parts = {}
@@ -274,8 +371,9 @@ def _resolve_debt_companyfacts(concepts, accession, period_end):
                     parts[tag] = v
             if parts:
                 debt_sum = sum(parts.values())
-                if debt_sum + non_debt == liab_cur:
-                    reconciled.setdefault(debt_sum, "+".join(sorted(parts)))
+                for non_debt in non_debt_cands:
+                    if debt_sum + non_debt == liab_cur:
+                        reconciled.setdefault(debt_sum, "+".join(sorted(parts)))
         if len(reconciled) == 1:
             debt_sum, tags_str = next(iter(reconciled.items()))
             return debt_sum, tags_str, "additive_current_debt", ""

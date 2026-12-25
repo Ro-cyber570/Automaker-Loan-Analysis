@@ -195,6 +195,85 @@ def _build_det_summary(
     }
 
 
+def auto_publish_verified_awaiting_resolutions(dsn: str) -> dict[str, Any]:
+    """Verify and auto-publish awaiting_approval resolutions that pass verification & active-filing freshness."""
+    published = 0
+    rejected_stale = 0
+    with psycopg.connect(dsn, sslmode="require") as conn:
+        rows = conn.execute(
+            """
+            SELECT e.id, e.cik, e.accession, e.period_end::text, e.metric,
+                   r.id, r.resolution_path, r.rule_id, r.verified_value_usd_m, r.reconciliation_basis,
+                   (
+                     EXISTS (SELECT 1 FROM public.company_filing_versions v WHERE v.cik = e.cik AND v.accession = e.accession)
+                     OR EXISTS (SELECT 1 FROM public.company_quarterly_facts q WHERE q.cik = e.cik AND q.accession = e.accession)
+                   ) AS is_active_filing
+              FROM public.exceptions e
+              JOIN public.resolutions r ON r.exception_id = e.id
+             WHERE e.investigation_status = 'awaiting_approval'
+             ORDER BY e.id
+            """
+        ).fetchall()
+        for exc_id, cik, accn, pend, metric, res_id, res_path, rule_id, val_m, basis, is_active in rows:
+            is_verified = (
+                res_path in ("deterministic_only", "ai_verified", "ai_prioritized", "ai_live")
+                and bool(rule_id)
+                and val_m is not None
+                and bool(basis)
+            )
+            if is_verified and is_active:
+                conn.execute(
+                    """
+                    UPDATE public.resolutions
+                       SET approval_status = 'approved',
+                           reviewed_by = 'auto_publish_v2',
+                           reviewed_at = now()
+                     WHERE id = %s
+                    """,
+                    (res_id,),
+                )
+                conn.execute(
+                    """
+                    UPDATE public.exceptions
+                       SET investigation_status = 'approved',
+                           updated_at = now()
+                     WHERE id = %s
+                    """,
+                    (exc_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO public.audit_history (exception_id, resolution_id, event_type, actor, payload)
+                    VALUES (%s, %s, 'resolution_auto_published', 'auto_publish_v2', %s::jsonb)
+                    """,
+                    (exc_id, res_id, json.dumps({"rule_id": rule_id, "basis": basis, "value_usd_m": str(val_m)})),
+                )
+                published += 1
+            else:
+                conn.execute(
+                    """
+                    UPDATE public.resolutions
+                       SET approval_status = 'rejected',
+                           reviewed_by = 'auto_publish_v2',
+                           reviewed_at = now()
+                     WHERE id = %s
+                    """,
+                    (res_id,),
+                )
+                conn.execute(
+                    """
+                    UPDATE public.exceptions
+                       SET investigation_status = 'rejected',
+                           updated_at = now()
+                     WHERE id = %s
+                    """,
+                    (exc_id,),
+                )
+                rejected_stale += 1
+        conn.commit()
+    return {"checked": len(rows), "auto_published": published, "rejected_stale": rejected_stale}
+
+
 def _snapshot_exception_counts(conn: Any) -> dict[str, int]:
     rows = conn.execute(
         "SELECT investigation_status, COUNT(*) FROM public.exceptions GROUP BY 1"
@@ -544,7 +623,12 @@ def main() -> None:
         raise SystemExit("Provide --dsn or INVESTIGATION_DB_URL / NEON_DATABASE_URL")
 
     if args.mode == "deterministic":
+        pub_pre = auto_publish_verified_awaiting_resolutions(args.dsn)
         res = run_deterministic_batch(args.dsn, user_agent=args.user_agent, limit=args.limit)
+        pub_post = auto_publish_verified_awaiting_resolutions(args.dsn)
+        with psycopg.connect(args.dsn, sslmode="require") as conn:
+            res["post_counts"] = _snapshot_exception_counts(conn)
+        res["awaiting_approval_reconciliation"] = {"pre": pub_pre, "post": pub_post}
     else:
         res = run_prioritized_ai_batch(
             args.dsn,
