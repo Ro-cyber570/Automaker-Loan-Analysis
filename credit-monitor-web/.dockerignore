@@ -1,0 +1,13 @@
+.git
+.gitignore
+node_modules
+.next
+.cache
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+tests
+README.md
+AGENTS.md
+CLAUDE.md

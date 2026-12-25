@@ -60,16 +60,26 @@ const loadsQuery = `
 
 let pools = new Map();
 
+function shouldDisableSsl(connectionString) {
+  return (
+    /[?&]sslmode=disable\b/i.test(connectionString) ||
+    process.env.DATABASE_SSL === "false" ||
+    process.env.PGSSLMODE === "disable" ||
+    /@(?:localhost|127\.0\.0\.1|postgres|db)(?::\d+)?\//i.test(connectionString)
+  );
+}
+
 function getPool(connectionString) {
   let pool = pools.get(connectionString);
   if (!pool) {
+    const disableSsl = shouldDisableSsl(connectionString);
     const url = new URL(connectionString);
     for (const key of ["ssl", "sslmode", "sslcert", "sslkey", "sslrootcert", "channel_binding"]) {
       url.searchParams.delete(key);
     }
     pool = new pg.Pool({
       connectionString: url.toString(),
-      ssl: { rejectUnauthorized: true },
+      ssl: disableSsl ? false : { rejectUnauthorized: true },
       max: 2,
       connectionTimeoutMillis: 10000,
       idleTimeoutMillis: 15000,

@@ -1,0 +1,44 @@
+# Version control & CI
+.git
+.github
+.gitignore
+
+# Secrets & environment files
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.crt
+
+# Python caches & local environments
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.venv*
+venv/
+.dagster_home/
+.dagster_io/
+
+# Frontend & Node.js
+credit-monitor-web/
+
+# Large SEC datasets, caches, outputs & archives
+.sector-cache/
+output/
+selected-data/
+archive/
+contexts/
+*.zip
+*.xlsx
+*.xlsm
+*.pbix
+*.db
+*.sqlite
+
+# Tests & documentation
+tests/
+README.md
+AGENTS.md
+project_implementation_plan.md

@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -60,7 +61,11 @@ class ExceptionConfig(Config):
     period_end: str = "2026-03-31"
     metric: str = "current_debt_usd_m"
     quarter: int = 1
-    fsds_dir: str = str(REPO_ROOT.parents[1] / "FilingSignal-Debug-8fe1ad7" / "sector-march-reconstruction")
+    fsds_dir: str = (
+        str(REPO_ROOT.parents[1] / "FilingSignal-Debug-8fe1ad7" / "sector-march-reconstruction")
+        if len(REPO_ROOT.parents) > 1
+        else ""
+    )
     record_json: str = ""
     mock_ai_response_json: str = ""
     persistence_dsn: str = ""
@@ -231,6 +236,53 @@ def _build_record_from_sec_companyfacts(cik: str, accession: str, period_end: st
     }
 
 
+def _build_record_from_db(target: dict[str, Any]) -> dict[str, Any]:
+    """Build a minimal filing record from local PostgreSQL facts when live SEC fetch is disabled or offline."""
+    dsn = (target.get("persistence_dsn") or "").strip()
+    record: dict[str, Any] = {
+        "adsh": target["accession"],
+        "cik": target["cik"],
+        "period": target["period_end"],
+        "name": f"CIK {target['cik']}",
+        "lines": [],
+        "facts": {},
+        "scoped_facts": {},
+        "debt_components": {},
+        "cal_liabilities_current": [],
+    }
+    if not dsn:
+        return record
+    try:
+        with _connect_db(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT company, cash_usd_m, current_debt_usd_m, capex_ytd_usd_m,
+                           cash_source_tag, debt_source_tags, capex_source_tag
+                      FROM public.company_quarterly_facts
+                     WHERE cik = %s AND accession = %s
+                     LIMIT 1
+                    """,
+                    (target["cik"], target["accession"]),
+                )
+                row = cur.fetchone()
+        if row:
+            company, cash_m, debt_m, capex_m, cash_tag, debt_tags, capex_tag = row
+            record["name"] = company or record["name"]
+            if cash_m is not None and cash_tag:
+                record["facts"][f"{cash_tag}:0"] = [float(cash_m) * USD_MILLION]
+            if debt_m is not None and debt_tags:
+                first_tag = str(debt_tags).split("+")[0].strip()
+                if first_tag:
+                    record["facts"][f"{first_tag}:0"] = [float(debt_m) * USD_MILLION]
+            if capex_m is not None and capex_tag:
+                qtrs = 4 if int(target.get("quarter") or 1) == 4 else int(target.get("quarter") or 1)
+                record["facts"][f"{capex_tag}:{qtrs}"] = [float(capex_m) * USD_MILLION]
+    except Exception:
+        pass
+    return record
+
+
 @op(retry_policy=TRANSIENT_RETRY)
 def retrieve_trusted_evidence(context: OpExecutionContext, target: dict[str, Any]) -> dict[str, Any]:
     """Retrieve parsed SEC facts via sector_financials or live SEC companyfacts and build trusted EvidenceItems."""
@@ -250,10 +302,21 @@ def retrieve_trusted_evidence(context: OpExecutionContext, target: dict[str, Any
                 record = matches[0]
                 source_ref = fsds_path.name
         if record is None:
-            record = _build_record_from_sec_companyfacts(
-                target["cik"], target["accession"], target["period_end"]
-            )
-            source_ref = "sec_companyfacts"
+            if os.environ.get("FILINGSIGNAL_LIVE_SEC", "1") == "1":
+                try:
+                    record = _build_record_from_sec_companyfacts(
+                        target["cik"], target["accession"], target["period_end"]
+                    )
+                    source_ref = "sec_companyfacts"
+                except Exception as exc:
+                    if os.environ.get("FILINGSIGNAL_DEMO_MODE") != "1":
+                        raise
+                    context.log.warning(f"Live SEC fetch unavailable ({exc}); using local DB fallback")
+                    record = _build_record_from_db(target)
+                    source_ref = "local_db_snapshot"
+            else:
+                record = _build_record_from_db(target)
+                source_ref = "local_db_snapshot"
 
     evidence = build_evidence_from_record(record, source_ref=source_ref)
     context.log.info(f"Built {len(evidence)} trusted EvidenceItems from {source_ref}")
@@ -316,6 +379,42 @@ def call_ai_investigation(context: OpExecutionContext, unresolved_ctx: dict[str,
                 verification = verify_proposal(proposal, evidence, record, quarter=target["quarter"])
         return {
             "path": "ai_mocked",
+            "bundle": bundle,
+            "proposal": proposal.model_dump(mode="json"),
+            "verification": verification.model_dump(mode="json"),
+            "tool_trace": [],
+            "total_tokens": 0,
+        }
+
+    if not os.environ.get("GROQ_API_KEY", "").strip():
+        partial = build_deterministic_partial_resolution(record, target["metric"], evidence)
+        ev_ids = [k for k in evidence if evidence[k].value is not None][:2]
+        if partial is not None:
+            proposal = InvestigationProposal(
+                accession=target["accession"],
+                period_end=target["period_end"],
+                metric=target["metric"],
+                status="partial_resolution",
+                proposed_value=None,
+                partial_resolution=partial,
+                evidence_ids=ev_ids,
+                reconciliation_basis="groq_disabled_deterministic_partial",
+                explanation="GROQ_API_KEY is not configured; generated deterministic partial resolution in demo mode.",
+            )
+        else:
+            proposal = InvestigationProposal(
+                accession=target["accession"],
+                period_end=target["period_end"],
+                metric=target["metric"],
+                status="insufficient_evidence",
+                proposed_value=None,
+                evidence_ids=ev_ids,
+                reconciliation_basis="groq_disabled_demo_mode",
+                explanation="GROQ_API_KEY is not configured; AI investigation skipped in deterministic-only demo mode.",
+            )
+        verification = verify_proposal(proposal, evidence, record, quarter=target["quarter"])
+        return {
+            "path": "ai_disabled_demo",
             "bundle": bundle,
             "proposal": proposal.model_dump(mode="json"),
             "verification": verification.model_dump(mode="json"),

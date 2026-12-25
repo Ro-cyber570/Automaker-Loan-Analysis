@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-filingsignal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-filingsignal}
+      POSTGRES_DB: ${POSTGRES_DB:-filingsignal}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-filingsignal} -d ${POSTGRES_DB:-filingsignal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  db-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["python", "scripts/init_self_hosted_db.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      INVESTIGATION_DB_URL: postgresql://${POSTGRES_USER:-filingsignal}:${POSTGRES_PASSWORD:-filingsignal}@postgres:5432/${POSTGRES_DB:-filingsignal}?sslmode=disable
+    volumes:
+      - ./credit-monitor-web/lib/sec-snapshot.json:/app/sample_data/sec-snapshot.json:ro
+    restart: "no"
+
+  web:
+    build:
+      context: ./credit-monitor-web
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      NEON_DATABASE_URL: postgresql://${POSTGRES_USER:-filingsignal}:${POSTGRES_PASSWORD:-filingsignal}@postgres:5432/${POSTGRES_DB:-filingsignal}?sslmode=disable
+      INVESTIGATION_DB_URL: postgresql://${POSTGRES_USER:-filingsignal}:${POSTGRES_PASSWORD:-filingsignal}@postgres:5432/${POSTGRES_DB:-filingsignal}?sslmode=disable
+      DATABASE_SSL: "false"
+      FILINGSIGNAL_DEMO_MODE: ${FILINGSIGNAL_DEMO_MODE:-1}
+      SEC_SNAPSHOT_PREVIEW: ${SEC_SNAPSHOT_PREVIEW:-1}
+      INVESTIGATION_ADMIN_TOKEN: ${INVESTIGATION_ADMIN_TOKEN:-}
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      INVESTIGATION_DB_URL: postgresql://${POSTGRES_USER:-filingsignal}:${POSTGRES_PASSWORD:-filingsignal}@postgres:5432/${POSTGRES_DB:-filingsignal}?sslmode=disable
+      FILINGSIGNAL_DEMO_MODE: ${FILINGSIGNAL_DEMO_MODE:-1}
+      FILINGSIGNAL_LIVE_SEC: ${FILINGSIGNAL_LIVE_SEC:-0}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, psycopg; psycopg.connect(os.environ['INVESTIGATION_DB_URL'], connect_timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pgdata:

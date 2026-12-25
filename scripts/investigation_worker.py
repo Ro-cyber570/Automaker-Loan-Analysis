@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import socket
 import sys
 import threading
 import time
@@ -141,7 +142,7 @@ def poll_loop(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="FilingSignal investigation polling worker")
     parser.add_argument("--dsn", default=os.environ.get("INVESTIGATION_DB_URL", ""))
-    parser.add_argument("--worker-id", default=f"worker-{os.getpid()}")
+    parser.add_argument("--worker-id", default=f"worker-{socket.gethostname()}-{os.getpid()}")
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--lease-seconds", type=int, default=300)
     parser.add_argument("--max-jobs", type=int, default=None)

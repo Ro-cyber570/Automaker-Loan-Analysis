@@ -5,10 +5,14 @@ const pools = new Map();
 function getPool(connectionString) {
   let pool = pools.get(connectionString);
   if (!pool) {
-    const isLocal = /localhost|127\.0\.0\.1/i.test(connectionString);
+    const disableSsl =
+      /[?&]sslmode=disable\b/i.test(connectionString) ||
+      process.env.DATABASE_SSL === "false" ||
+      process.env.PGSSLMODE === "disable" ||
+      /@(?:localhost|127\.0\.0\.1|postgres|db)(?::\d+)?\//i.test(connectionString);
     pool = new pg.Pool({
       connectionString,
-      ssl: isLocal ? false : { rejectUnauthorized: true },
+      ssl: disableSsl ? false : { rejectUnauthorized: true },
       max: 4,
       idleTimeoutMillis: 15000,
       connectionTimeoutMillis: 10000,
@@ -639,6 +643,14 @@ export async function requireAdmin(request) {
     if (hdrEmail && hdrId) user = { userId: hdrId, email: hdrEmail };
   }
   if (!user) {
+    const connStr = getInvestigationConnectionString();
+    const isLocalDb =
+      /[?&]sslmode=disable\b/i.test(connStr) ||
+      /@(?:localhost|127\.0\.0\.1|postgres|db)(?::\d+)?\//i.test(connStr);
+    const isCloudProd = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+    if (process.env.FILINGSIGNAL_DEMO_MODE === "1" && !isCloudProd && isLocalDb) {
+      return { ok: true, actor: "demo-admin" };
+    }
     return { ok: false, status: 401, error: "Administrator authentication required." };
   }
   const allowList = (process.env.INVESTIGATION_ADMIN_EMAILS || "")

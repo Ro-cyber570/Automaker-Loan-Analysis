@@ -1,5 +1,129 @@
 # FilingSignal
 
+## Self-Hosted Quickstart (Docker Compose)
+
+Run FilingSignal locally with PostgreSQL, Next.js, and the Python investigation worker in three commands—no Neon, Groq API key, or SEC credentials required:
+
+```bash
+git clone https://github.com/Ro-cyber570/Automaker-Loan-Analysis.git
+cd Automaker-Loan-Analysis
+docker compose up -d --build
+```
+
+Then open `http://127.0.0.1:3000`.
+
+### System Requirements
+
+- **Docker Engine** 24+ and **Docker Compose** v2+ (tested on Ubuntu WSL2 Docker Engine `29.10.2` and Compose `v5.8.1`; Docker Desktop is not required)
+- **4 GB RAM** (minimum 2 GB free for building Next.js + running PostgreSQL and Dagster worker)
+- **2 GB free disk space** for container images (`~1.1 GB` combined) and the PostgreSQL volume
+
+### Architecture
+
+```text
+  Browser (localhost only)
+     │  http://127.0.0.1:3000
+     ▼
+┌────────────────────────────┐      ┌──────────────────────────────────┐
+│  web (Next.js standalone)  │─────▶│  postgres (postgres:16-alpine)   │
+│  Port 127.0.0.1:3000       │      │  Internal network only (5432)    │
+└────────────────────────────┘      │  Volume: pgdata                  │
+                                    └──────────────────────────────────┘
+┌────────────────────────────┐                     ▲
+│  db-init (one-shot init)   │─────────────────────┤
+│  Schemas + sec-snapshot    │                     │
+└────────────────────────────┘                     │
+                                    ┌──────────────┴───────────────────┐
+  Optional: Groq API / SEC EDGAR ◀──│  worker (Python + Dagster)       │
+  (disabled in default demo mode)   │  Polls investigation_jobs queue  │
+                                    └──────────────────────────────────┘
+```
+
+- **`postgres`**: Internal-only PostgreSQL 16 database (not exposed on the host) with persistent volume `pgdata` and `pg_isready` health check.
+- **`db-init`**: One-shot initializer (`restart: "no"`) that applies `sql/migrations.sql`, reporting views, and `sql/exception_workflow_migrations.sql`, then seeds `credit-monitor-web/lib/sec-snapshot.json` and 4 sample Investigation Center items only when tables are empty.
+- **`web`**: Production Next.js standalone server bound to `127.0.0.1:3000` with `/api/health` health check.
+- **`worker`**: Python polling worker running `scripts/investigation_worker.py` with PostgreSQL lease/heartbeat recovery and shared rate-limit coordination.
+
+### Demo Mode vs. Full Mode
+
+| Feature | Default Demo Mode | Full Mode (`.env`) |
+| --- | --- | --- |
+| **Database** | Local `postgres` container (`pgdata`) | Local `postgres` (or external PostgreSQL) |
+| **Financial Dataset** | 300 sanitized public SEC rows (`sec-snapshot.json`) | Same + live SEC EDGAR fetches (`FILINGSIGNAL_LIVE_SEC=1`, `SEC_USER_AGENT`) |
+| **AI Investigation** | Disabled (`groq_disabled_demo_mode`); deterministic checks + clean abstention | Enabled when `GROQ_API_KEY` is set |
+| **Investigation Admin** | Allowed on localhost when `FILINGSIGNAL_DEMO_MODE=1` and DB is local | Set `FILINGSIGNAL_DEMO_MODE=0` and `INVESTIGATION_ADMIN_TOKEN` |
+
+To customize configuration, copy `.env.example` to `.env` (never commit `.env`), edit the values, and run `docker compose up -d`.
+
+### Optional Groq AI Configuration
+
+In default demo mode, `GROQ_API_KEY` is empty and the worker skips LLM calls (`resolution_path = ai_disabled_demo`, `reconciliation_basis = groq_disabled_demo_mode`), relying on deterministic XBRL rules or abstaining cleanly. To enable AI-assisted investigation for unresolved filing exceptions:
+
+1. Copy `.env.example` to `.env`.
+2. Set `GROQ_API_KEY=<your-groq-api-key>` (and optionally `GROQ_MODEL`, defaulting to `qwen/qwen3.8-27b`).
+3. Restart the worker: `docker compose up -d worker`.
+
+### Financial-Data Verification Methodology
+
+FilingSignal separates **deterministic extraction**, **AI-assisted proposal**, and **human approval**:
+
+1. **Deterministic XBRL Reconciliation**: `scripts/sector_financials.py` and `scripts/dagster_investigation.py` extract USD-only primary-statement and partitioned facts (`cash_usd_m`, `current_debt_usd_m`, `ocf_ytd_usd_m`, `capex_ytd_usd_m`, and credit metrics) using explicit basis rules (`consolidated_current_debt`, `segment_partition_debt`, `balance_sheet_reconciled_debt`, etc.).
+2. **Evidence-Grounded AI Gate**: Only when deterministic rules cannot resolve an exception does the Dagster pipeline invoke Groq (`SecFilingToolbox`). Proposals must cite trusted `EvidenceItem` IDs and pass `verify_proposal()` before reaching `awaiting_approval`; otherwise the worker records `partial_resolution` or `abstained` (`insufficient_evidence`).
+3. **Immutable Human Approval Overlay**: Approved resolutions are recorded via PostgreSQL `approve_exception_resolution` with `FOR UPDATE` row locking and immutable `audit_history` entries. Effective values are exposed through `public.v_effective_company_quarterly_facts` without overwriting raw filing facts.
+
+### Screenshots
+
+Key UI views available at `http://127.0.0.1:3000`:
+- **Liquidity & Credit Dashboard**: Sector rankings, cash-to-current-debt ratios, trailing free cash flow, and point-in-time (`as_of`) replay.
+- **Investigation Center**: Exception queue, evidence inspection, worker job status, human approval/rejection, and threaded dispute comments.
+- **Stress & Screening Panel**: Covenant stress testing and custom screening rules.
+
+*(Note: Static screenshot assets are not yet bundled in the repository; capture and add them under `docs/screenshots/` before publishing the release announcement.)*
+
+### Limitations
+
+- **GitHub Actions ingestion routes**: `/api/ingest/company` and `/api/ingest/sector` dispatch GitHub Actions workflows in production and are inactive in standalone Docker Compose demo mode without GitHub/SEC credentials.
+- **Demo admin mode**: `FILINGSIGNAL_DEMO_MODE=1` grants localhost Investigation Center admin actions when connected to a local database; for any internet-exposed deployment, set `FILINGSIGNAL_DEMO_MODE=0` and configure `INVESTIGATION_ADMIN_TOKEN`.
+- **Single-node Compose**: Intended for local/single-host self-hosting; multi-node orchestration is not included.
+
+### License Recommendation
+
+No `LICENSE` file is currently present in this repository. Bundled sample data (`sec-snapshot.json`) is derived from public-domain U.S. SEC EDGAR filings, and runtime dependencies use permissive licenses (`MIT`, `ISC`, `Apache-2.0`, and `LGPL-3.0` for `psycopg[binary]` as an unmodified library). **Apache-2.0** (or **MIT**) is recommended before publishing.
+
+### Container Lifecycle Commands
+
+```bash
+# View container status and health
+docker compose ps
+
+# Follow logs across services
+docker compose logs -f web worker
+
+# Restart services without rebuilding
+docker compose restart
+
+# Scale investigation workers horizontally (e.g. 2 replicas)
+docker compose up -d --scale worker=2
+
+# Stop containers while preserving database data
+docker compose down
+```
+
+### Data Persistence & Reset Warning
+
+PostgreSQL data is stored in the named Docker volume `pgdata`. Stopping or recreating containers with `docker compose down` or `docker compose restart` **preserves** all financial data, approvals, comments, and job history.
+
+> **WARNING — Destructive Reset:** Running `docker compose down -v` **permanently deletes** the `pgdata` volume and all database state. Only use `-v` when you intentionally want to wipe the database and re-initialize from an empty state.
+
+### Troubleshooting
+
+- **Port `3000` already in use**: Set `WEB_PORT=3001` in `.env` and open `http://127.0.0.1:3001`.
+- **Docker socket permission denied in WSL2**: Add your user to the `docker` group (`sudo usermod -aG docker $USER`) and restart WSL, or run with `sudo`.
+- **Slow first build**: Initial `npm ci` + `next build` + `pip install` takes ~2–4 minutes; subsequent restarts use cached layers.
+- **Health check failing on `web`**: Check `docker compose logs web db-init` to verify `db-init` exited `0` and `postgres` is healthy.
+
+---
+
 Run **Load sector data to Neon** as the entry point. It checks the requested dataset in Neon, reuses a matching successful extraction artifact when available, or triggers **Sector quarterly financials** and follows that specific run until completion.
 
 ## Install
@@ -61,7 +185,7 @@ Each missing cash, debt, operating-cash-flow YTD or capital-spending YTD input n
 
 Candidate evidence supports a review decision. A segment, restricted-cash amount, or combined investment-spending figure requires a definition and scope check before being used in a consolidated metric. Some issuers combine capital spending with investments or use an unclassified balance sheet. Those cases can require the full filing and its debt or cash-flow notes, including XBRL contexts and calculation relationships. Broader reported amounts should retain their own definitions before a comparable metric is derived.
 
-Local testing on 120 selected FY2024�FY2025 company-quarters increased cash coverage from 106 to 120 and current-debt coverage from 69 to 105. Rows flagged for review decreased from 71 to 35. These comparisons use sector-v3 as the baseline and the local SEC bulk records, without a new Company Facts cross-check. Run a fresh extraction after publishing sector-v4 to measure coverage across the entire requested five-year population. This changes the dataset signature and reuses the established extraction, validation and transactional Neon load process.
+Local testing on 120 selected FY2024FY2025 company-quarters increased cash coverage from 106 to 120 and current-debt coverage from 69 to 105. Rows flagged for review decreased from 71 to 35. These comparisons use sector-v3 as the baseline and the local SEC bulk records, without a new Company Facts cross-check. Run a fresh extraction after publishing sector-v4 to measure coverage across the entire requested five-year population. This changes the dataset signature and reuses the established extraction, validation and transactional Neon load process.
 
 ## Artifacts
 
@@ -73,7 +197,7 @@ The source run uploads these files for seven days.
 - `validation.json` gives row counts, mapping-review counts and blocking errors.
 - `manifest.json` records the inputs, selection methodology, source URLs and CSV checksums.
 
-validation.json includes metric_coverage by SIC. Compare each field�s available count with the selected row count before comparing peer groups. The versioned dataset signature requests a fresh extraction on the next automatic load.
+validation.json includes metric_coverage by SIC. Compare each fields available count with the selected row count before comparing peer groups. The versioned dataset signature requests a fresh extraction on the next automatic load.
 
 The first extraction scans historical SEC quarterly bulk datasets, including adjacent calendar years needed for fiscal calendars. It can download several gigabytes and take substantially longer than the original three-company run. Later matching requests can skip extraction after the loaded values reconcile. Changing industries, years or top-N changes the dataset signature.
 
@@ -95,7 +219,7 @@ Run `python -m unittest discover -s tests -v` from the repository root. The chec
 
 ## Verification of this package
 
-The default 2021–2025 configuration was exercised against SEC datasets and Company Facts on December 6, 2026. It produced 300 selected company-quarter rows with zero blocking validation errors. Of these, 171 rows had complete metrics and 129 required review of one or more metric mappings. There were 942 matching available field comparisons against Company Facts. The annual candidate audit excluded 1,184 unresolved or nonpositive revenue candidates. This coverage limitation remains relevant when interpreting the rankings.
+The default 2021â2025 configuration was exercised against SEC datasets and Company Facts on December 6, 2026. It produced 300 selected company-quarter rows with zero blocking validation errors. Of these, 171 rows had complete metrics and 129 required review of one or more metric mappings. There were 942 matching available field comparisons against Company Facts. The annual candidate audit excluded 1,184 unresolved or nonpositive revenue candidates. This coverage limitation remains relevant when interpreting the rankings.
 
 All eight regression tests passed, and both workflow YAML files were parsed successfully. The live GitHub dispatch and Neon transaction require testing in your repository with your secrets. The package contains code and instructions. Running the workflow generates the data artifacts.
 
