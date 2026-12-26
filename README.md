@@ -1,5 +1,17 @@
 # FilingSignal
 
+Live Production App: **[https://filingsignal.vercel.app/](https://filingsignal.vercel.app/)**
+
+FilingSignal is an open-source, self-hosted and cloud-deployable SEC financial monitoring and verification platform covering **502 companies** (`500` S&P 500 constituents + `2` pre-existing monitored issuers, `11,320` quarterly observations across `2021–2026`).
+
+### Production Coverage & Verification Summary
+
+- **Exception Backlog (`7,493` evaluated, `0` remaining open)**: `4,856` `approved` resolutions (`4,830` incremental verified recoveries), `68` `partial_resolution` findings (excluded from official metrics), `2,569` `abstained` (insufficient evidence).
+- **Current Debt Coverage (`v_effective_company_quarterly_facts`)**: `industrial` **`78.3%`** (`6,604 / 8,434`), `utility` **`55.8%`** (`421 / 754`), `reit` **`18.2%`** (`118 / 650`), `non_sp500` **`100.0%`** (`40 / 40`).
+- **CapEx Coverage**: `industrial` `94.3%`, `utility` `84.0%`, `reit` `84.0%` (`312` `CAPEX-REIT-001` recoveries).
+- **Independent Accuracy Validation**: `100 / 100` sampled statement-aware corrections matched original SEC filings (`0` mismatches); `14 / 30` (`46.7%`) recovery on held-out unresolved cases with `0 / 15` false acceptances.
+- **Documentation**: [Architecture](docs/ARCHITECTURE.md) · [End-to-End Walkthrough](docs/WALKTHROUGH.md) · [Engineering & Interview Guide](docs/INTERVIEW_GUIDE.md)
+
 ## Self-Hosted Quickstart (Docker Compose)
 
 Run FilingSignal locally with PostgreSQL, Next.js, and the Python investigation worker in three commands—no Neon, Groq API key, or SEC credentials required:
@@ -91,9 +103,9 @@ FilingSignal separates **deterministic extraction**, **AI-assisted proposal**, a
 - **Demo admin mode**: `FILINGSIGNAL_DEMO_MODE=1` grants localhost Investigation Center admin actions when connected to a local database; for any internet-exposed deployment, set `FILINGSIGNAL_DEMO_MODE=0` and configure `INVESTIGATION_ADMIN_TOKEN`.
 - **Single-node Compose**: Intended for local/single-host self-hosting; multi-node orchestration is not included.
 
-### License Recommendation
+### License & Attribution
 
-No `LICENSE` file is currently present in this repository. Bundled sample data (`sec-snapshot.json`) is derived from public-domain U.S. SEC EDGAR filings, and runtime dependencies use permissive licenses (`MIT`, `ISC`, `Apache-2.0`, and `LGPL-3.0` for `psycopg[binary]` as an unmodified library). **Apache-2.0** (or **MIT**) is recommended before publishing.
+FilingSignal is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)) with third-party notices in [NOTICE](NOTICE). Bundled sample data (`sec-snapshot.json`) is derived from public-domain U.S. SEC EDGAR filings.
 
 ### Container Lifecycle Commands
 
