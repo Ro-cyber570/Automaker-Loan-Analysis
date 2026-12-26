@@ -477,6 +477,40 @@ def run_statement_aware_batch(
                 status = res["status"]
                 if status == "unresolved":
                     unresolved_open += 1
+                    abstain_summary = {
+                        "accession": accn,
+                        "period_end": pend,
+                        "metric": metric,
+                        "resolution_path": "deterministic_only",
+                        "ai_skipped": True,
+                        "final_decision": "abstain",
+                        "value_usd_m": None,
+                        "proposal": {
+                            "status": "abstain",
+                            "scope": "consolidated",
+                            "explanation": f"Evaluated statement hierarchy ({res.get('reason', 'unresolved')}); insufficient deterministic evidence.",
+                        },
+                        "verification": {
+                            "decision": "abstain",
+                            "reconciliation_basis": res.get("reason", "statement_hierarchy_unresolved"),
+                            "rule_id": "STMT-EVAL-UNRESOLVED-001",
+                            "rule_version": "1.1.0",
+                            "reason": res.get("reason", "statement_hierarchy_unresolved"),
+                        },
+                    }
+                    ep.persist_investigation_outcome(
+                        conn,
+                        abstain_summary,
+                        {},
+                        cik=cik,
+                        fiscal_year=int(fy) if fy else int(pend[:4]),
+                        fiscal_quarter=int(fq) if fq else None,
+                        filing_version_id=fv_id,
+                        source_run_id=run_id,
+                        actor="batch_statement_xbrl_v1",
+                        auto_publish=True,
+                    )
+                    by_rule["STMT-EVAL-UNRESOLVED-001"] += 1
                     continue
 
                 rule_id = res["rule_id"]
@@ -582,6 +616,89 @@ def run_statement_aware_batch(
         "pre_counts": pre_counts,
         "post_counts": post_counts,
         "processing_time_seconds": elapsed,
+    }
+
+
+def run_statement_drain(
+    dsn: str,
+    *,
+    user_agent: str,
+    batch_size: int = 500,
+    max_batches: int | None = None,
+    checkpoint_file: Path | None = None,
+    cache_dir: Path = sec_client.DEFAULT_CACHE_DIR,
+) -> dict[str, Any]:
+    """Drain all remaining open exceptions in resumable accession-grouped batches of batch_size."""
+    started = time.monotonic()
+    batch_num = 0
+    totals = {
+        "batches_completed": 0,
+        "total_distinct_exceptions_investigated": 0,
+        "newly_verified_figures": 0,
+        "partial_findings": 0,
+        "abstained_insufficient_evidence": 0,
+        "errors": 0,
+        "sec_network_requests": 0,
+        "sec_cache_hits": 0,
+    }
+    with psycopg.connect(dsn, sslmode="require") as conn:
+        initial_counts = _snapshot_exception_counts(conn)
+
+    last_res = None
+    while max_batches is None or batch_num < max_batches:
+        batch_num += 1
+        res = run_statement_aware_batch(
+            dsn,
+            user_agent=user_agent,
+            cache_dir=cache_dir,
+            limit=batch_size,
+        )
+        last_res = res
+        inv = res["total_distinct_exceptions_investigated"]
+        if inv == 0:
+            break
+        totals["batches_completed"] += 1
+        totals["total_distinct_exceptions_investigated"] += inv
+        totals["newly_verified_figures"] += res["newly_verified_figures"]
+        totals["partial_findings"] += res["partial_findings"]
+        totals["abstained_insufficient_evidence"] += res["unresolved_remaining_open"]
+        totals["errors"] += res["errors"]
+        totals["sec_network_requests"] += res["sec_stats"]["network_requests"]
+        totals["sec_cache_hits"] += res["sec_stats"]["cache_hits"]
+        if checkpoint_file:
+            checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint_file.write_text(
+                json.dumps(
+                    {
+                        "batch_num": batch_num,
+                        "totals": totals,
+                        "post_counts": res["post_counts"],
+                        "elapsed_seconds": round(time.monotonic() - started, 2),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        print(
+            f"[statement batch {batch_num}] investigated={inv} verified={res['newly_verified_figures']} "
+            f"partial={res['partial_findings']} abstained={res['unresolved_remaining_open']} "
+            f"open_left={res['post_counts']['open']} errors={res['errors']}",
+            flush=True,
+        )
+        if res["post_counts"]["open"] == 0 or (inv == res["errors"]):
+            break
+
+    with psycopg.connect(dsn, sslmode="require") as conn:
+        final_counts = _snapshot_exception_counts(conn)
+
+    return {
+        "mode": "statement_drain",
+        "groq_calls": 0,
+        "token_consumption": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        **totals,
+        "initial_counts": initial_counts,
+        "final_counts": final_counts,
+        "processing_time_seconds": round(time.monotonic() - started, 2),
     }
 
 
@@ -789,6 +906,9 @@ def main() -> None:
     parser.add_argument("--user-agent", default=os.environ.get("SEC_USER_AGENT", "FilingSignal/2.1 contact@filingsignal.local"))
     parser.add_argument("--mode", choices=("deterministic", "statement", "ai"), default="deterministic")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=500)
+    parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--checkpoint-file", default=None)
     parser.add_argument("--max-ai-jobs", type=int, default=10)
     parser.add_argument("--token-budget", type=int, default=40000)
     args = parser.parse_args()
@@ -803,7 +923,17 @@ def main() -> None:
             res["post_counts"] = _snapshot_exception_counts(conn)
         res["awaiting_approval_reconciliation"] = {"pre": pub_pre, "post": pub_post}
     elif args.mode == "statement":
-        res = run_statement_aware_batch(args.dsn, user_agent=args.user_agent, limit=args.limit)
+        if args.limit is not None:
+            res = run_statement_aware_batch(args.dsn, user_agent=args.user_agent, limit=args.limit)
+        else:
+            cp = Path(args.checkpoint_file) if args.checkpoint_file else (sec_client.DEFAULT_CACHE_DIR.parent / "statement_backlog_checkpoint.json")
+            res = run_statement_drain(
+                args.dsn,
+                user_agent=args.user_agent,
+                batch_size=args.batch_size,
+                max_batches=args.max_batches,
+                checkpoint_file=cp,
+            )
     else:
         res = run_prioritized_ai_batch(
             args.dsn,
